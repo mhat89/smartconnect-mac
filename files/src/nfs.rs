@@ -449,14 +449,12 @@ pub async fn probe_write(
                 }
                 Ok(Err(e)) => {
                     out.push_str(&format!("READ  {size:>8} B -> error, stopping: {e:#}\n"));
-                    desynced = true;
                     break;
                 }
                 Err(_) => {
                     out.push_str(&format!(
                         "READ  {size:>8} B -> NO REPLY within 5 s (server hung), stopping\n"
                     ));
-                    desynced = true;
                     break;
                 }
             }

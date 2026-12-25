@@ -242,6 +242,24 @@ PC → phone, acted on when `data.cmd` is 0 or 1 (OBSERVED, phone app):
 - The daemon advertises tile 3 by default on macOS and starts the bundled helper on the phone's
   request.
 
+### In-app live preview (macOS)
+
+`smartconnect-webcam --preview` (or `--output preview`) also serves a live MJPEG preview over a
+unix socket at `$TMPDIR/smartconnect/webcam-preview.sock`. The macOS app connects to this socket,
+reads length-prefixed JPEG frames (`[u32 be len][jpeg bytes]`), decodes them with `NSImage(data:)`,
+and displays them in `WebcamLiveCanvas`. This works without OBS Virtual Camera installed.
+
+The preview branch in GStreamer is:
+
+```
+videoconvert → videoscale (≤1920×1080; the phone sends 1280×720) → videorate → I420 → jpegenc quality=90 → fakesink name=preview_sink
+```
+
+The fakesink's `handoff` signal feeds each JPEG frame to a broadcast channel; a unix-stream client
+that connects late receives the latest frame immediately. Frame state (phase, cameraId, torchOn,
+zoom, fps, size, error) is written atomically to `$TMPDIR/smartconnect/webcam-state.json`.
+
+
 ## The `lite` flag
 
 `lite` in the phone's `cmd 0` is decided on the phone, not negotiated (OBSERVED, phone app): the

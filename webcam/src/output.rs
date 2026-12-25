@@ -37,6 +37,9 @@ pub enum Output {
     /// A macOS camera extension's sink stream, fed by `smartconnect-mac-helper camera-feed`
     /// (macOS default; the OBS Virtual Camera unless `SMARTCONNECT_CAMERA_UID` names another).
     Camera,
+    /// Live MJPEG preview stream over `$TMPDIR/smartconnect/webcam-preview.sock` for the macOS
+    /// app's widget, full pane, and pop-out window (works without OBS installed).
+    Preview,
     /// A video window (debugging on macOS).
     Window,
     /// Decode and drop (testing).
@@ -49,8 +52,20 @@ impl Output {
             Output::V4l2 { device, label } => format!("v4l2loopback {} (\"{label}\")", device.display()),
             Output::PipeWire => format!("PipeWire camera node \"{PIPEWIRE_DESCRIPTION}\""),
             Output::Camera => "the OBS Virtual Camera (every app can pick it)".into(),
+            Output::Preview => "SmartConnect in-app preview".into(),
             Output::Window => "a video window".into(),
             Output::Discard => "nowhere (decode only)".into(),
+        }
+    }
+
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Output::V4l2 { .. } => "v4l2",
+            Output::PipeWire => "pipewire",
+            Output::Camera => "camera",
+            Output::Preview => "preview",
+            Output::Window => "window",
+            Output::Discard => "none",
         }
     }
 }
@@ -79,9 +94,8 @@ fn loopback_devices_in(class_dir: &Path) -> Vec<(PathBuf, String)> {
     found
 }
 
-/// Resolves `--output`/`SMARTCONNECT_WEBCAM_OUTPUT` (`auto`, `v4l2`, `pipewire`, `camera`, `window`,
-/// `none`) and
-/// `--device`/`SMARTCONNECT_WEBCAM_DEVICE`.
+/// Resolves `--output`/`SMARTCONNECT_WEBCAM_OUTPUT` (`auto`, `v4l2`, `pipewire`, `camera`,
+/// `preview`, `window`, `none`) and `--device`/`SMARTCONNECT_WEBCAM_DEVICE`.
 pub fn choose(kind: &str, device: Option<&Path>) -> Result<Output> {
     let v4l2 = || -> Result<Option<Output>> {
         if let Some(dev) = device {
@@ -104,9 +118,10 @@ pub fn choose(kind: &str, device: Option<&Path>) -> Result<Output> {
         },
         "pipewire" => Ok(Output::PipeWire),
         "camera" => Ok(Output::Camera),
+        "preview" => Ok(Output::Preview),
         "window" => Ok(Output::Window),
         "none" => Ok(Output::Discard),
-        other => bail!("unknown output {other:?} (auto, v4l2, pipewire, camera, window, none)"),
+        other => bail!("unknown output {other:?} (auto, v4l2, pipewire, camera, preview, window, none)"),
     }
 }
 
@@ -129,6 +144,7 @@ mod tests {
         assert!(choose("v4l2", Some(Path::new("/dev/video-does-not-exist"))).is_err());
         assert_eq!(choose("pipewire", None).unwrap(), Output::PipeWire);
         assert_eq!(choose("camera", None).unwrap(), Output::Camera);
+        assert_eq!(choose("preview", None).unwrap(), Output::Preview);
         assert_eq!(choose("window", None).unwrap(), Output::Window);
         assert_eq!(choose("none", None).unwrap(), Output::Discard);
         assert!(choose("bogus", None).is_err());

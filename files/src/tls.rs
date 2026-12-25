@@ -11,13 +11,12 @@ use x509_parser::prelude::*;
 
 /// Build a client config that pins the server's certificate fingerprint.
 pub fn make_client_config(
-    our_certs: Vec<CertificateDer<'static>>,
-    our_key: PrivateKeyDer<'static>,
+    _our_certs: Vec<CertificateDer<'static>>,
+    _our_key: PrivateKeyDer<'static>,
     peer_fingerprint: String, // uppercase hex SHA-256(DER)
 ) -> Result<ClientConfig> {
     let verifier = Arc::new(FingerprintVerifier {
         expected_fp: peer_fingerprint,
-        is_client: true,
     });
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut config = ClientConfig::builder_with_provider(provider)
@@ -39,7 +38,6 @@ pub fn make_server_config(
 ) -> Result<ServerConfig> {
     let verifier = Arc::new(FingerprintVerifier {
         expected_fp: peer_fingerprint,
-        is_client: false,
     });
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut config = ServerConfig::builder_with_provider(provider)
@@ -92,7 +90,6 @@ pub fn generate_ephemeral_cert() -> Result<(Vec<CertificateDer<'static>>, Privat
 #[derive(Debug)]
 struct FingerprintVerifier {
     expected_fp: String,
-    is_client: bool,
 }
 
 impl ServerCertVerifier for FingerprintVerifier {
@@ -135,7 +132,6 @@ impl ServerCertVerifier for FingerprintVerifier {
             SignatureScheme::RSA_PSS_SHA512,
             SignatureScheme::ECDSA_NISTP256_SHA256,
             SignatureScheme::ECDSA_NISTP384_SHA384,
-            SignatureScheme::ECDSA_NISTP521_SHA512,
             SignatureScheme::ED25519,
         ]
     }
@@ -179,7 +175,6 @@ impl ClientCertVerifier for FingerprintVerifier {
             SignatureScheme::RSA_PSS_SHA512,
             SignatureScheme::ECDSA_NISTP256_SHA256,
             SignatureScheme::ECDSA_NISTP384_SHA384,
-            SignatureScheme::ECDSA_NISTP521_SHA512,
             SignatureScheme::ED25519,
         ]
     }

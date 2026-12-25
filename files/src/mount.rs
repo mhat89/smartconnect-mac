@@ -101,6 +101,24 @@ struct DirEntryData {
 /// are `async` and use `.await` internally - never `block_on` - because a nested
 /// `block_on` on the same runtime panics ("Cannot start a runtime from within a
 /// runtime"); it runs while a runtime context is already entered.
+/// Atomic inode <-> file-handle table so parallel FUSE threads never assign two inodes to the
+/// same file handle.
+struct InodeTable {
+    inodes: HashMap<u64, Vec<u8>>,
+    fh_to_ino: HashMap<Vec<u8>, u64>,
+    next_inode: u64,
+}
+
+impl Default for InodeTable {
+    fn default() -> Self {
+        Self {
+            inodes: HashMap::new(),
+            fh_to_ino: HashMap::new(),
+            next_inode: ROOT_INODE + 1,
+        }
+    }
+}
+
 pub struct PhoneFs {
     identity: NfsIdentity,
     // The phone's address and File Station ports, refilled on reconnect.
@@ -108,12 +126,14 @@ pub struct PhoneFs {
     export_path: String,
     // NFS connection (reconnected on demand)
     nfs_client: Mutex<Option<Nfs3Client<TokioIo<PhoneTlsStream>>>>,
+    // Incremented on each successful reconnect so concurrent FUSE worker threads
+    // hitting the same dropped socket reuse the fresh connection instead of
+    // each tearing it down and firing another svc 168 cmd 1001 handshake.
+    conn_gen: Mutex<u64>,
+    reconnect_lock: Mutex<()>,
     root_fh: Mutex<Option<Vec<u8>>>,
-    // Inode -> file handle mapping, and its reverse (file handle -> inode) so
-    // resolving an entry's inode is O(1) instead of a scan of every known inode.
-    inodes: Mutex<HashMap<u64, Vec<u8>>>,
-    fh_to_ino: Mutex<HashMap<Vec<u8>, u64>>,
-    next_inode: Mutex<u64>,
+    // Inode -> file handle mapping and reverse map guarded by one lock.
+    inode_table: Mutex<InodeTable>,
     // Caches populated from READDIRPLUS so browsing does not cost a round trip
     // per entry: attribute cache, (parent, name) -> inode, and directory listings.
     attr_cache: Mutex<HashMap<u64, (FileAttr, Instant)>>,
@@ -145,10 +165,10 @@ impl PhoneFs {
             }),
             export_path,
             nfs_client: Mutex::new(None),
+            conn_gen: Mutex::new(0),
+            reconnect_lock: Mutex::new(()),
             root_fh: Mutex::new(None),
-            inodes: Mutex::new(HashMap::new()),
-            fh_to_ino: Mutex::new(HashMap::new()),
-            next_inode: Mutex::new(ROOT_INODE + 1),
+            inode_table: Mutex::new(InodeTable::default()),
             attr_cache: Mutex::new(HashMap::new()),
             name_cache: Mutex::new(HashMap::new()),
             dir_cache: Mutex::new(HashMap::new()),
@@ -174,18 +194,23 @@ impl PhoneFs {
             )
         };
 
-        let conn = connect_to_phone(
-            self.identity.clone(),
-            &ip,
-            mount_port,
-            nfs_port,
-            fingerprint,
-            &self.export_path,
+        let conn = tokio::time::timeout(
+            RECONNECT_GRACE,
+            connect_to_phone(
+                self.identity.clone(),
+                &ip,
+                mount_port,
+                nfs_port,
+                fingerprint,
+                &self.export_path,
+            ),
         )
-        .await?;
+        .await
+        .context("connect to phone timed out")??;
 
         *self.root_fh.lock().await = Some(conn.root_fh.clone());
         *client_guard = Some(conn.nfs_client);
+        *self.conn_gen.lock().await += 1;
         Ok(())
     }
 
@@ -199,17 +224,19 @@ impl PhoneFs {
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T>>,
     {
+        let gen_before = *self.conn_gen.lock().await;
         match op().await {
             Err(e) if call_failed(&e) => {
                 tracing::warn!("files: phone NFS call failed ({e:#}); reconnecting");
-                self.reconnect().await?;
+                self.reconnect(gen_before).await?;
+                let gen_mid = *self.conn_gen.lock().await;
                 match op().await {
                     Err(e2) if call_failed(&e2) => {
                         // Still failing on a fresh connection: the File Station session most
                         // likely restarted and handed out new ports, so the cached endpoint is
                         // stale. Ask the daemon for a fresh handshake before the final attempt.
                         tracing::warn!("files: still failing after reconnect ({e2:#}); redialing with fresh ports");
-                        self.reconnect_fresh().await?;
+                        self.reconnect_fresh(gen_mid).await?;
                         op().await
                     }
                     other => other,
@@ -231,8 +258,13 @@ impl PhoneFs {
     /// Redial the phone after its link dropped. The known ports are tried first — the
     /// common case is a blipped TCP connection with File Station still up — and only if
     /// that fails do we ask the daemon for fresh ports, which the phone hands out when its
-    /// session restarted.
-    async fn reconnect(&self) -> Result<()> {
+    /// session restarted. Serialized via `reconnect_lock` so parallel FUSE workers reuse
+    /// one fresh connection instead of storming the phone.
+    async fn reconnect(&self, seen_gen: u64) -> Result<()> {
+        let _guard = self.reconnect_lock.lock().await;
+        if *self.conn_gen.lock().await != seen_gen && self.nfs_client.lock().await.is_some() {
+            return Ok(());
+        }
         // Drop the dead client so `ensure_connected` dials again.
         *self.nfs_client.lock().await = None;
         if self.try_connect().await {
@@ -258,7 +290,11 @@ impl PhoneFs {
     /// Redial after a plain reconnect still failed: skip the cached ports (they are stale) and
     /// ask the daemon for a fresh handshake, which the phone answers with new File Station
     /// ports once its session has restarted. This is the second, deeper retry in `reconnecting`.
-    async fn reconnect_fresh(&self) -> Result<()> {
+    async fn reconnect_fresh(&self, seen_gen: u64) -> Result<()> {
+        let _guard = self.reconnect_lock.lock().await;
+        if *self.conn_gen.lock().await != seen_gen && self.nfs_client.lock().await.is_some() {
+            return Ok(());
+        }
         *self.nfs_client.lock().await = None;
 
         if let Ok(Ok((ip, mount_port, nfs_port, fingerprint, _path))) = tokio::time::timeout(
@@ -287,21 +323,17 @@ impl PhoneFs {
         )
     }
 
-    /// Get or assign an inode for a file handle. The reverse map makes this O(1):
-    /// a directory listing resolves one inode per entry, so a linear scan here
-    /// would make listing a large directory O(n²).
+    /// Get or assign an inode for a file handle under a single lock so concurrent FUSE
+    /// worker threads always agree on inode numbers.
     async fn get_inode(&self, fh: &[u8]) -> u64 {
-        if let Some(ino) = self.fh_to_ino.lock().await.get(fh).copied() {
+        let mut table = self.inode_table.lock().await;
+        if let Some(ino) = table.fh_to_ino.get(fh).copied() {
             return ino;
         }
-        let ino = {
-            let mut next = self.next_inode.lock().await;
-            let ino = *next;
-            *next += 1;
-            ino
-        };
-        self.inodes.lock().await.insert(ino, fh.to_vec());
-        self.fh_to_ino.lock().await.insert(fh.to_vec(), ino);
+        let ino = table.next_inode;
+        table.next_inode += 1;
+        table.inodes.insert(ino, fh.to_vec());
+        table.fh_to_ino.insert(fh.to_vec(), ino);
         ino
     }
 
@@ -310,9 +342,10 @@ impl PhoneFs {
         if ino == ROOT_INODE {
             self.root_fh.lock().await.clone().context("no root fh")
         } else {
-            self.inodes
+            self.inode_table
                 .lock()
                 .await
+                .inodes
                 .get(&ino)
                 .cloned()
                 .context("inode not found")
@@ -506,8 +539,14 @@ impl PhoneFs {
                         .insert((ino, name.clone()), entry_ino);
                     entry_ino
                 }
-                // No handle in the reply: fall back to a dummy inode.
-                Nfs3Option::None => self.get_inode(&[]).await,
+                // No handle in the reply: derive a per-entry key so handleless entries
+                // do not all collapse onto the same inode.
+                Nfs3Option::None => {
+                    let mut synthetic = Vec::with_capacity(8 + name.len());
+                    synthetic.extend_from_slice(&ino.to_le_bytes());
+                    synthetic.extend_from_slice(&name);
+                    self.get_inode(&synthetic).await
+                }
             };
 
             entries.push(DirEntryData { ino: entry_ino, kind, name });
@@ -583,6 +622,7 @@ impl PhoneFs {
 
     /// Flush a file's buffered writes to the phone (`COMMIT`). Called on close and fsync.
     async fn commit_impl(&self, ino: u64) -> Result<()> {
+        self.ensure_connected().await?;
         let fh = self.file_handle(ino).await?;
         let mut client = self.nfs_client.lock().await;
         let client = client.as_mut().context("no NFS client")?;
@@ -1036,6 +1076,7 @@ pub async fn mount_phone(
     // so Finder can paste/create/delete on the volume.
     let mut config = Config::default();
     config.mount_options = vec![
+        #[cfg(not(target_os = "macos"))]
         MountOption::AutoUnmount,
         MountOption::FSName(volname.to_owned()),
         MountOption::CUSTOM(format!("volname={volname}")),

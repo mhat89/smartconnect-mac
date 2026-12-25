@@ -118,6 +118,14 @@ impl StatusHub {
         let int = |k: &str| data.get(k).and_then(Value::as_i64);
         let flag = |k: &str| data.get(k).and_then(Value::as_bool).unwrap_or(false);
         let text = |k: &str| data.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+        // Phone svc 25 `cap["5"]` bit 16 means it will not sync notifications to this PC
+        // (sync off for this PC, global switch off, or listener permission missing).
+        if service_id == 25
+            && cmd == Some(1)
+            && data.pointer("/cap/5").and_then(Value::as_i64).is_some_and(|c| c & 16 != 0)
+        {
+            warn!("notifications: phone reports notification sync OFF for this PC (svc 25 cap[5] bit 16) — enable it in Smart Connect on the phone");
+        }
         match (service_id, cmd) {
             (25, Some(1)) => self.update(|s| {
                 s.battery = int("battery").or(s.battery);

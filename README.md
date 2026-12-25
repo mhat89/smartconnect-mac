@@ -170,7 +170,7 @@ of the phone app may behave differently. See [known limitations](#known-limitati
 |---|---|---|
 | PC lock tile | ✅ | Locks the session through the helper (screen-lock state is streamed so the phone's tile updates). |
 | Hotspot tile | 🟡 | The phone starts a hotspot with PC-chosen credentials. |
-| Webcam tile (phone camera as a Mac camera) | ✅ | Start **Webcam** from the phone tile or menu-bar panel. Choose **OBS Virtual Camera** in FaceTime, Zoom or your browser. The panel controls the lens, light and zoom. Video runs at 1280×720 at 30 fps, scaled to 1920×1080. Requires GStreamer and OBS, which can stay closed. See [webcam setup](docs/usage.md#phone-as-a-webcam). |
+| Webcam tile (phone camera as a Mac camera) | ✅ | Start **Webcam** from the phone tile or menu-bar panel. Choose **OBS Virtual Camera** in FaceTime, Zoom or your browser, or use the in-app live preview (no OBS needed). The panel controls the lens, light and zoom. Video runs at 1280×720 at 30 fps, scaled to 1920×1080. Requires GStreamer, which can stay closed. See [webcam setup](docs/usage.md#phone-as-a-webcam). |
 | Cross Control, phone as a display | ❌ | Available only in the Linux project. |
 
 </details>

@@ -61,7 +61,13 @@ impl NfsIdentity {
         let fingerprint = hex::encode_upper(hasher.finalize());
 
         fs::write(cert_dir.join(CERT_FILE), &cert_pem).context("write cert")?;
-        fs::write(cert_dir.join(KEY_FILE), &key_pem).context("write key")?;
+        let key_path = cert_dir.join(KEY_FILE);
+        fs::write(&key_path, &key_pem).context("write key")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
+        }
         fs::write(cert_dir.join(FP_FILE), &fingerprint).context("write fingerprint")?;
 
         Ok(Self { cert_pem, key_pem, fingerprint })

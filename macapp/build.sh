@@ -142,6 +142,13 @@ build_swift() {
 }
 
 WEBCAM=0
+GST_FW_DIR="/Library/Frameworks/GStreamer.framework/Versions/Current"
+GST_FW_PKGCONFIG="$GST_FW_DIR/lib/pkgconfig"
+GST_FW_RPATH=""
+if [ -d "$GST_FW_PKGCONFIG" ]; then
+    export PKG_CONFIG_PATH="$GST_FW_PKGCONFIG${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+    GST_FW_RPATH="$GST_FW_DIR/lib"
+fi
 if command -v pkg-config >/dev/null && pkg-config --exists gstreamer-webrtc-1.0 gstreamer-sdp-1.0; then
     WEBCAM=1
 fi
@@ -163,13 +170,22 @@ build_arch() {
     webcam_bin=0
     if [ "$WEBCAM" = 1 ]; then
         echo "==> building smartconnect-webcam for $arch ($triple)"
-        if cargo build --release --target "$triple" -p smartconnect-webcam; then
+        if [ -n "$GST_FW_RPATH" ]; then
+            if RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-Wl,-rpath,$GST_FW_RPATH" \
+                cargo build --release --target "$triple" -p smartconnect-webcam; then
+                webcam_bin=1
+            else
+                echo "warning: smartconnect-webcam skipped for $arch (GStreamer libraries for that architecture not available?)" >&2
+            fi
+        elif cargo build --release --target "$triple" -p smartconnect-webcam; then
             webcam_bin=1
         else
             echo "warning: smartconnect-webcam skipped for $arch (GStreamer libraries for that architecture not available?)" >&2
         fi
+    elif [ -d "$GST_FW_DIR" ] && [ ! -d "$GST_FW_PKGCONFIG" ]; then
+        echo "==> skipping smartconnect-webcam for $arch: GStreamer runtime is installed, but the devel package (headers/pkgconfig) is missing (install gstreamer-1.0-devel-*.pkg)"
     else
-        echo "==> skipping smartconnect-webcam for $arch: GStreamer not found (brew install gstreamer libnice-gstreamer)"
+        echo "==> skipping smartconnect-webcam for $arch: GStreamer not found (install gstreamer-1.0-devel-*.pkg or brew install gstreamer libnice-gstreamer)"
     fi
 
     mkdir -p "$app_dir"

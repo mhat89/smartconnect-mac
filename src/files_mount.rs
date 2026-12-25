@@ -13,7 +13,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -25,14 +25,16 @@ use crate::server::Daemon;
 
 const FILES_BIN: &str = "smartconnect-files";
 /// How long a stopped mount process gets to unmount cleanly before it is killed.
-const STOP_GRACE: Duration = Duration::from_secs(5);
-/// How long after spawning a mount we wait for the volume to appear on the mount
-/// table before deciding the process is stuck and restarting it. Covers the
-/// handshake plus the FUSE round trips that precede the first mounted volume.
-const MOUNT_STARTUP_GRACE: Duration = Duration::from_secs(25);
+const STOP_GRACE: Duration = Duration::from_secs(6);
+/// How long after spawning a mount we wait for the volume to become live before deciding
+/// the process is stuck and restarting it. Matches `fuser`'s own 60 s wait for macFUSE's
+/// FSKit extension to start up, plus headroom for the phone handshake.
+const MOUNT_STARTUP_GRACE: Duration = Duration::from_secs(65);
 /// How long the readability probe may take before a volume counts as not live. Opening the
 /// directory is a light FUSE op, but a wedged mount can block it indefinitely, so it is bounded.
 const LIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Exponential backoff steps after repeated fast failures / stuck mounts.
+const RETRY_BACKOFF_SECS: &[u64] = &[4, 8, 16, 30, 60];
 
 /// The supervised `smartconnect-files mount` process and the user's latest intent.
 #[derive(Default)]
@@ -40,19 +42,41 @@ pub struct FilesMount {
     child: Mutex<Option<Child>>,
     /// The user asked to unmount: the supervisor must not remount until the phone reconnects.
     user_unmounted: AtomicBool,
+    /// Cached result of the latest `volume_live()` probe so `status()` stays instant.
+    live: AtomicBool,
+    /// Consecutive mount attempts that exited fast or never became readable.
+    fast_failures: AtomicU32,
+    /// Last spawn/exit error line, surfaced to the desktop UI.
+    last_error: Mutex<Option<String>>,
     /// When the current child was spawned, so a mount that never becomes a live
     /// volume is restarted instead of being trusted forever.
     started_at: Mutex<Option<Instant>>,
+    /// Earliest instant the supervisor may respawn after a failed attempt.
+    next_retry_at: Mutex<Option<Instant>>,
 }
 
 impl FilesMount {
     /// The binary to run: `$SMARTCONNECT_FILES_BIN`, else `smartconnect-files` next to the daemon
     /// (an install or the workspace target dir), else the bare name on `$PATH`.
+    ///
+    /// Deliberately does *not* go through `platform::helper_binary()`, which checks
+    /// `$SMARTCONNECT_HELPER_BIN` (meant for `smartconnect-mac-helper`).
     fn binary() -> PathBuf {
         if let Some(p) = std::env::var_os("SMARTCONNECT_FILES_BIN").filter(|p| !p.is_empty()) {
             return PathBuf::from(p);
         }
-        platform::helper_binary(FILES_BIN)
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join(FILES_BIN)))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from(FILES_BIN))
+    }
+
+    /// Persistent log file alongside `smartconnectd.log` and `smartconnect-webcam.log`.
+    fn log_path() -> PathBuf {
+        let dir = platform::log_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join("smartconnect-files.log")
     }
 
     /// Whether a `smartconnect-files` binary can actually be found (so the UI can explain a
@@ -65,18 +89,24 @@ impl FilesMount {
         std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(&bin).is_file()))
     }
 
-    /// Whether our mount process is still running. Reaps it when it exited on its own.
-    fn running(&self) -> bool {
+    /// Whether our mount process is still running. Reaps it when it exited on its own and
+    /// returns `true` if a previously tracked child just died.
+    fn poll_running(&self) -> (bool, bool) {
         let mut slot = self.child.lock().unwrap();
         let exited = match slot.as_mut() {
             Some(child) => !matches!(child.try_wait(), Ok(None)),
-            None => return false,
+            None => return (false, false),
         };
         if exited {
             *slot = None;
-            return false;
+            self.live.store(false, Ordering::SeqCst);
+            return (false, true);
         }
-        true
+        (true, false)
+    }
+
+    fn running(&self) -> bool {
+        self.poll_running().0
     }
 
     /// The volume paths the running mount recorded for us (`$TMPDIR/smartconnect/files-mounts.json`).
@@ -96,14 +126,16 @@ impl FilesMount {
     /// Whether at least one of the volumes the mount recorded is a live, actually readable
     /// macFUSE mount.
     ///
-    /// A stuck process can keep running (and hold `/dev/macfuse0`) after its volume has gone:
-    /// the path still statfs(2)s as `macfuse` — the mount table entry survives — yet every read
-    /// fails with ENXIO. That phantom volume shows in Finder and in `files_status`, but nothing
-    /// can be listed from it. Opening the directory is what tells a working mount apart from the
-    /// phantom, so a live volume must both statfs as macFUSE *and* be openable. The probe can
-    /// block on a wedged mount, so it runs off the async runtime under `LIVE_PROBE_TIMEOUT`.
+    /// A stuck process can keep running (and hold `/dev/macfuse0` or an FSKit channel) after its
+    /// volume has gone: the path still statfs(2)s as `macfuse`, yet every read fails with ENXIO.
+    /// Opening the directory tells a working mount apart from the phantom, so a live volume must
+    /// both statfs as macFUSE *and* be openable. The probe runs off the async runtime under
+    /// `LIVE_PROBE_TIMEOUT`.
     async fn volume_live(&self) -> bool {
         let volumes = self.volumes();
+        if volumes.is_empty() {
+            return false;
+        }
         let probe = tokio::task::spawn_blocking(move || {
             volumes.iter().any(|v| {
                 let path = Path::new(v);
@@ -113,31 +145,76 @@ impl FilesMount {
         matches!(tokio::time::timeout(LIVE_PROBE_TIMEOUT, probe).await, Ok(Ok(true)))
     }
 
-    /// Kill a mount process that is running but not backing a readable volume, and wait for it to
-    /// exit. SIGKILL because a process stuck on the macFUSE device often ignores SIGTERM. Waiting
-    /// matters: mounting again before the kernel releases `/dev/macfuseN` just produces another
-    /// phantom volume, which is why a quick SIGKILL-then-remount loop never recovered.
-    async fn kill_stuck(&self) {
+    /// Ask the mount process to unmount cleanly (SIGTERM so its signal handler runs
+    /// `diskutil unmount force`), falling back to SIGKILL + explicit `diskutil unmount force`
+    /// so macFUSE FSKit never leaves a dead ENXIO phantom mount under `/Volumes`.
+    async fn stop_child(&self, force: bool) {
         *self.started_at.lock().unwrap() = None;
+        self.live.store(false, Ordering::SeqCst);
+        let volumes = self.volumes();
+        let mut forced_kill = force;
         let child = self.child.lock().unwrap().take();
         if let Some(mut child) = child {
             if let Some(pid) = child.id() {
-                signal(pid, libc::SIGKILL);
+                signal(pid, if force { libc::SIGKILL } else { libc::SIGTERM });
             }
             if tokio::time::timeout(STOP_GRACE, child.wait()).await.is_err() {
+                forced_kill = true;
                 let _ = child.start_kill();
                 let _ = child.wait().await;
             }
         }
+        if forced_kill {
+            for vol in volumes {
+                let mut cmd = Command::new("diskutil");
+                cmd.args(["unmount", "force", &vol])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                let _ = tokio::time::timeout(Duration::from_secs(5), cmd.status()).await;
+            }
+        }
+        let _ = std::fs::remove_file(platform::runtime_dir().join("files-mounts.json"));
+    }
+
+    /// Record a failed attempt and schedule the next retry using exponential backoff.
+    fn record_failure(&self, reason: Option<String>) {
+        let count = self.fast_failures.fetch_add(1, Ordering::SeqCst) + 1;
+        let idx = (count as usize).saturating_sub(1).min(RETRY_BACKOFF_SECS.len() - 1);
+        let delay = Duration::from_secs(RETRY_BACKOFF_SECS[idx]);
+        *self.next_retry_at.lock().unwrap() = Some(Instant::now() + delay);
+        *self.started_at.lock().unwrap() = None;
+        let err = reason.or_else(last_log_line);
+        if let Some(ref msg) = err {
+            warn!(attempt = count, retry_in_s = delay.as_secs(), "files: mount failed ({msg})");
+        } else {
+            warn!(attempt = count, retry_in_s = delay.as_secs(), "files: mount exited before becoming readable");
+        }
+        *self.last_error.lock().unwrap() = err;
+    }
+
+    fn reset_backoff(&self) {
+        self.fast_failures.store(0, Ordering::SeqCst);
+        *self.next_retry_at.lock().unwrap() = None;
+        *self.last_error.lock().unwrap() = None;
     }
 
     /// Mount/Unmount state for the desktop UI.
     pub fn status(&self) -> Value {
         let running = self.running();
+        let volumes = if running { self.volumes() } else { Vec::<String>::new() };
+        let live = running && self.live.load(Ordering::SeqCst);
+        let mounting = running && !live;
+        let last_error = self.last_error.lock().unwrap().clone();
         json!({
             "mounted": running,
-            "volumes": if running { self.volumes() } else { Vec::<String>::new() },
+            "live": live,
+            "mounting": mounting,
+            "volumes": volumes,
             "available": Self::available(),
+            "userUnmounted": self.user_unmounted.load(Ordering::SeqCst),
+            "fastFailures": self.fast_failures.load(Ordering::SeqCst),
+            "lastError": last_error,
         })
     }
 
@@ -152,7 +229,7 @@ impl FilesMount {
         // fresh mount that has not produced a volume yet.
         let _ = std::fs::remove_file(platform::runtime_dir().join("files-mounts.json"));
         let bin = Self::binary();
-        let log_path = platform::runtime_dir().join("smartconnect-files.log");
+        let log_path = Self::log_path();
         let log = std::fs::OpenOptions::new().create(true).append(true).open(&log_path)?;
         let mut cmd = Command::new(&bin);
         cmd.arg("mount")
@@ -164,21 +241,29 @@ impl FilesMount {
             .kill_on_drop(true);
         let child = cmd.spawn().map_err(|e| {
             let hint = if e.kind() == std::io::ErrorKind::NotFound {
-                format!(" (not next to smartconnectd or on PATH; set SMARTCONNECT_FILES_BIN)")
+                " (not next to smartconnectd or on PATH; set SMARTCONNECT_FILES_BIN)".to_owned()
             } else {
                 String::new()
             };
             std::io::Error::new(e.kind(), format!("{}: {e}{hint}", bin.display()))
         })?;
-        info!(pid = child.id().unwrap_or_default(), bin = %bin.display(), volume = name, log = %log_path.display(), "files: mounting the phone's storage");
+        info!(
+            pid = child.id().unwrap_or_default(),
+            bin = %bin.display(),
+            volume = name,
+            log = %log_path.display(),
+            "files: mounting the phone's storage"
+        );
+        self.live.store(false, Ordering::SeqCst);
         *self.started_at.lock().unwrap() = Some(Instant::now());
         *self.child.lock().unwrap() = Some(child);
         Ok(())
     }
 
-    /// Mount now (the app's Mount button). Clears any earlier manual unmount.
+    /// Mount now (the app's Mount button). Clears any earlier manual unmount and backoff.
     pub fn mount(&self, name: &str) -> Value {
         self.user_unmounted.store(false, Ordering::SeqCst);
+        self.reset_backoff();
         let mut message = "mounting".to_owned();
         let mut ok = true;
         if !self.running()
@@ -186,7 +271,7 @@ impl FilesMount {
         {
             ok = false;
             message = format!("can't start {FILES_BIN}: {e}");
-            warn!("files: {message}");
+            self.record_failure(Some(message.clone()));
         }
         with_result(self.status(), ok, &message)
     }
@@ -195,7 +280,9 @@ impl FilesMount {
     /// until the phone reconnects.
     pub fn unmount(&self) -> Value {
         self.user_unmounted.store(true, Ordering::SeqCst);
+        self.reset_backoff();
         *self.started_at.lock().unwrap() = None;
+        self.live.store(false, Ordering::SeqCst);
         if let Some(mut child) = self.child.lock().unwrap().take() {
             // SIGTERM first: the mount session unmounts its volumes and exits on its own.
             if let Some(pid) = child.id() {
@@ -212,20 +299,10 @@ impl FilesMount {
         with_result(self.status(), true, "unmounting")
     }
 
-    /// Stops the mount process (daemon shutdown), waiting briefly for a clean unmount.
+    /// Stops the mount process (daemon shutdown or phone disconnect), waiting briefly for a clean
+    /// unmount.
     pub async fn stop(&self) {
-        *self.started_at.lock().unwrap() = None;
-        let child = self.child.lock().unwrap().take();
-        if let Some(mut child) = child {
-            if let Some(pid) = child.id() {
-                signal(pid, libc::SIGTERM);
-            }
-            if tokio::time::timeout(STOP_GRACE, child.wait()).await.is_err() {
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-            }
-        }
-        let _ = std::fs::remove_file(platform::runtime_dir().join("files-mounts.json"));
+        self.stop_child(false).await;
     }
 
     /// Mounts once a phone session is verified and takes the volumes away when it drops. An
@@ -240,34 +317,74 @@ impl FilesMount {
             let connected = daemon.is_connected();
             if connected && !was_connected {
                 self.user_unmounted.store(false, Ordering::SeqCst);
+                self.reset_backoff();
                 info!("files: phone connected; mounting its storage");
+            } else if !connected && was_connected {
+                self.reset_backoff();
+                if self.running() {
+                    info!("files: phone disconnected; unmounting its storage");
+                    self.stop().await;
+                } else {
+                    self.live.store(false, Ordering::SeqCst);
+                }
             }
             was_connected = connected;
 
             if connected && !self.user_unmounted.load(Ordering::SeqCst) {
-                // Remount when the process is gone, or when it is still alive but no
-                // longer backing a live volume (stuck on /dev/macfuse0). The latter
-                // gets a grace period so a mount that is still starting up is not
-                // mistaken for a stuck one.
-                let mut restart = !self.running();
-                if !restart && !self.volume_live().await {
-                    let stuck = self
+                let (running, just_exited) = self.poll_running();
+                if just_exited {
+                    let lived_long = self
                         .started_at
                         .lock()
                         .unwrap()
                         .is_some_and(|t| t.elapsed() > MOUNT_STARTUP_GRACE);
-                    if stuck {
-                        warn!("files: mount is running but its volume is not readable; restarting it");
-                        self.kill_stuck().await;
-                        restart = true;
+                    if lived_long {
+                        // A healthy mount that exited late gets a quick clean restart.
+                        self.reset_backoff();
+                    } else {
+                        self.record_failure(None);
                     }
                 }
+
+                let mut restart = !running;
+                if running {
+                    let is_live = self.volume_live().await;
+                    self.live.store(is_live, Ordering::SeqCst);
+                    if is_live {
+                        // Reset backoff once a mount is confirmed readable.
+                        if self.fast_failures.load(Ordering::SeqCst) > 0
+                            || self.last_error.lock().unwrap().is_some()
+                        {
+                            self.reset_backoff();
+                        }
+                    } else {
+                        let stuck = self
+                            .started_at
+                            .lock()
+                            .unwrap()
+                            .is_some_and(|t| t.elapsed() > MOUNT_STARTUP_GRACE);
+                        if stuck {
+                            warn!("files: mount is running but its volume is not readable; restarting it");
+                            self.stop_child(true).await;
+                            self.record_failure(Some(
+                                "mount started but its volume was not readable (check macFUSE extension)".to_owned(),
+                            ));
+                            restart = true;
+                        }
+                    }
+                }
+
                 if restart {
-                    let name = daemon.phone_name();
-                    if let Err(e) = self.spawn_mount(&name) {
-                        warn!("files: can't mount the phone's storage ({e})");
-                        tokio::time::sleep(Duration::from_secs(30)).await;
-                        continue;
+                    let waiting = self
+                        .next_retry_at
+                        .lock()
+                        .unwrap()
+                        .is_some_and(|until| Instant::now() < until);
+                    if !waiting {
+                        let name = daemon.phone_name();
+                        if let Err(e) = self.spawn_mount(&name) {
+                            self.record_failure(Some(format!("can't start {FILES_BIN}: {e}")));
+                        }
                     }
                 }
             }
@@ -285,6 +402,23 @@ fn with_result(mut status: Value, ok: bool, message: &str) -> Value {
     status
 }
 
+/// Read the last meaningful line from `smartconnect-files.log` for UI error hints.
+fn last_log_line() -> Option<String> {
+    let text = std::fs::read_to_string(FilesMount::log_path()).ok()?;
+    text.lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| {
+            let max = 220;
+            if line.chars().count() > max {
+                line.chars().take(max).collect::<String>() + "…"
+            } else {
+                line.to_owned()
+            }
+        })
+}
+
 fn signal(pid: u32, sig: libc::c_int) {
     if let Ok(pid) = libc::pid_t::try_from(pid) {
         // SAFETY: kill(2) on a child we spawned.
@@ -295,9 +429,10 @@ fn signal(pid: u32, sig: libc::c_int) {
 /// Whether `path` is currently mounted as a macFUSE volume.
 ///
 /// A directory that merely sits at the same path is not a mount: after a stuck
-/// mount the process can still hold `/dev/macfuse0` while the volume is gone from
-/// the mount table. `statfs(2)` reports the filesystem actually backing the path,
-/// so its type tells a live mount (macfuse) apart from the underlying disk (apfs).
+/// mount the process can still hold `/dev/macfuse0` or an FSKit channel while the
+/// volume is gone from the mount table. `statfs(2)` reports the filesystem
+/// actually backing the path, so its type tells a live mount (macfuse) apart from
+/// the underlying disk (apfs).
 #[cfg(target_os = "macos")]
 fn is_macfuse_mount(path: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
@@ -311,7 +446,8 @@ fn is_macfuse_mount(path: &Path) -> bool {
     }
     // SAFETY: f_fstypename is a NUL-terminated C string inside `st`.
     let fstype = unsafe { std::ffi::CStr::from_ptr(st.f_fstypename.as_ptr()) };
-    fstype.to_bytes().starts_with(b"macfuse")
+    let bytes = fstype.to_bytes();
+    bytes.starts_with(b"macfuse") || bytes.starts_with(b"osxfuse")
 }
 
 /// Linux has no `f_fstypename`; the FUSE superblock magic tells a live `fuser` mount
@@ -329,4 +465,23 @@ fn is_macfuse_mount(path: &Path) -> bool {
         return false;
     }
     st.f_type == FUSE_SUPER_MAGIC
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_resets_and_grows() {
+        let fm = FilesMount::default();
+        assert_eq!(fm.fast_failures.load(Ordering::SeqCst), 0);
+        fm.record_failure(Some("boom".into()));
+        assert_eq!(fm.fast_failures.load(Ordering::SeqCst), 1);
+        assert!(fm.next_retry_at.lock().unwrap().is_some());
+        assert_eq!(fm.last_error.lock().unwrap().as_deref(), Some("boom"));
+        fm.reset_backoff();
+        assert_eq!(fm.fast_failures.load(Ordering::SeqCst), 0);
+        assert!(fm.next_retry_at.lock().unwrap().is_none());
+        assert!(fm.last_error.lock().unwrap().is_none());
+    }
 }

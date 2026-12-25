@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast;
-use tracing::{debug, warn};
+use tracing::{info, warn};
 
 use crate::status::runtime_dir;
 
@@ -100,7 +100,7 @@ impl Notifier {
             loop {
                 match listener.accept().await {
                     Ok((stream, _)) => {
-                        debug!("notifications: SmartConnect.app connected");
+                        info!("notifications: SmartConnect.app connected to notifications.sock");
                         cs.streams.lock().await.push(stream);
                     }
                     Err(e) => {
@@ -124,15 +124,21 @@ impl Notifier {
 
     /// Handles one svc 5/37 frame from the phone.
     pub async fn handle(self: &Arc<Self>, service_id: i64, n: &Value) {
-        let Some(key) = n.get("key").and_then(Value::as_str) else { return };
-        match n.get("event").and_then(Value::as_i64) {
+        let Some(key) = n.get("key").and_then(Value::as_str) else {
+            info!(service = service_id, "notifications: ignoring frame without key");
+            return;
+        };
+        let event = n.get("event").and_then(Value::as_i64);
+        let ty = n.get("type").and_then(Value::as_i64);
+        let pkg = n.pointer("/data/package_name").and_then(Value::as_str).unwrap_or_default();
+        match event {
             Some(0 | 1) => {
-                if n.get("type").and_then(Value::as_i64) == Some(TYPE_CUSTOM_VIEW) {
+                if ty == Some(TYPE_CUSTOM_VIEW) {
+                    info!(service = service_id, ?event, %pkg, "notifications: skipping custom-view notification (type 7)");
                     return; // custom RemoteViews: no usable text
                 }
-                let pkg = n.pointer("/data/package_name").and_then(Value::as_str).unwrap_or_default();
                 if is_muted(pkg) {
-                    debug!(%pkg, "notifications: muted app");
+                    info!(service = service_id, %pkg, "notifications: skipping muted app");
                     return;
                 }
                 let fp = fingerprint(n);
@@ -228,14 +234,13 @@ impl Notifier {
         });
         self.shown.lock().unwrap().seen.insert(key.to_owned());
         self.shown_text.lock().unwrap().insert(key.to_owned(), (title.clone(), body.clone(), app.clone()));
-        debug!(%pkg, "notifications: shown");
 
         if self.clients.broadcast(&frame.to_string()).await {
-            debug!(%pkg, key, "notifications: forwarded to SmartConnect.app");
+            info!(service = service_id, %pkg, is_call, "notifications: forwarded to SmartConnect.app");
             return Ok(());
         }
         // No app: a best-effort banner. It cannot offer actions or replies.
-        warn!(%pkg, key, "notifications: no app client; using osascript fallback");
+        warn!(service = service_id, %pkg, "notifications: no app client; using osascript fallback");
         osascript_notification(&app, &title, &body).await;
         Ok(())
     }

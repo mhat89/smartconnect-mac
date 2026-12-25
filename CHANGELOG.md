@@ -15,6 +15,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The READM
   QuickLook preview, Finder drag-out and drag-in to copy files onto the phone. The tile itself
   shows a small preview mosaic of the mounted volume, and a shared status store drives the
   Mount/Unmount controls.
+- macOS webcam: in-app live preview of the phone's camera. `smartconnect-webcam --preview` serves
+  MJPEG frames over `$TMPDIR/smartconnect/webcam-preview.sock`, which `WebcamLiveCanvas` displays.
+  Works without OBS Virtual Camera. Also writes real-time camera state to `webcam-state.json`
+  (camera id, torch, zoom, fps, decoded size, error).
 
 ### Changed
 

@@ -13,12 +13,14 @@ pub const SERVICE_DEVICE_PAIRED: i64 = 19;
 /// it and only brings a service up when the PC lists it (no entry for 9 = no clipboard NEGO), so
 /// list only services the daemon answers. Versions are the Windows 09.0.3.013 values.
 pub fn service_versions() -> Value {
-    json!({ "0": 3, "1": 10, "2": 5, "3": 3, "9": 4, "13": 1, "15": 16, "22": 2, "25": 1, "26": 1, "202": 1 })
+    json!({ "0": 3, "1": 10, "2": 5, "3": 3, "5": 2, "9": 4, "13": 1, "15": 16, "22": 2, "25": 1, "26": 1, "202": 1 })
 }
 
 /// Per-service capability levels advertised as `device.caps` (Windows sends 3 for clipboard).
 pub fn service_caps() -> Value {
-    json!({ "1": 2, "9": 3, "15": 3, "16": 3, "26": 2, "202": 1 })
+    // `"5": 2` matches the Windows verify reply (docs/protocol/README.md); without it some
+    // phone app versions never start pushing service 5/37 notifications to this PC.
+    json!({ "1": 2, "5": 2, "9": 3, "15": 3, "16": 3, "26": 2, "202": 1 })
 }
 
 /// Service 25 (device status) id.

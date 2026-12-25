@@ -19,7 +19,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::net::Ipv4Addr;
 use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -45,7 +45,9 @@ const USAGE: &str = "usage: smartconnect-webcam [--start | --stop | --check | --
   --test-pattern [S] feed a test pattern to the output for S seconds (default 10), no phone needed
   --switch-camera    front <-> back camera        --torch     toggle the phone's light
   --zoom N           zoom level (0 = none)        --cameras   ask the phone for its camera state
-  --output           auto (default): v4l2loopback when present, else PipeWire; none = decode only
+  --output           auto (default): v4l2loopback when present, else PipeWire; preview = in-app
+                     live preview socket; camera = OBS Virtual Camera; window = native window; none
+  --preview          also stream live JPEG frames to the app preview socket (tee alongside output)
   --quality          encoder bitrate the phone may use: low 1.5, medium 4, high 8 (default),
                      max 15 Mbit/s. The phone always sends 1280x720 at 30 fps in this mode.
                      Default from ~/.config/smartconnect-linux/webcam.json {\"quality\": \"high\"}
@@ -173,6 +175,184 @@ fn lock_path() -> PathBuf {
     runtime_dir().join("smartconnect-webcam.lock")
 }
 
+fn preview_socket_path() -> PathBuf {
+    runtime_dir().join("webcam-preview.sock")
+}
+
+fn state_path() -> PathBuf {
+    runtime_dir().join("webcam-state.json")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Live preview server ($TMPDIR/smartconnect/webcam-preview.sock) + state snapshot
+
+/// Broadcasts length-prefixed JPEG frames (`[u32 be len][jpeg bytes]`) to connected UI clients
+/// (SmartConnect.app Home widget, full pane, and pop-out window). Uses a bounded channel so the
+/// GStreamer streaming thread never blocks on a slow reader.
+struct PreviewServer {
+    tx: mpsc::SyncSender<Vec<u8>>,
+    latest: Arc<Mutex<Option<Vec<u8>>>>,
+    stop: Arc<AtomicBool>,
+    #[allow(dead_code)]
+    frames_sent: Arc<AtomicU64>,
+}
+
+impl PreviewServer {
+    fn start() -> Result<Arc<Self>> {
+        let path = preview_socket_path();
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).with_context(|| format!("bind {}", path.display()))?;
+        let _ = listener.set_nonblocking(true);
+        let clients: Arc<Mutex<Vec<UnixStream>>> = Arc::new(Mutex::new(Vec::new()));
+        let latest: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let frames_sent = Arc::new(AtomicU64::new(0));
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(8);
+
+        eprintln!("webcam: preview server listening on {}", path.display());
+
+        // Accept thread.
+        {
+            let clients = clients.clone();
+            let latest = latest.clone();
+            let stop = stop.clone();
+            let frames_sent = frames_sent.clone();
+            std::thread::Builder::new().name("webcam-preview-accept".into()).spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            // The accepted socket inherits O_NONBLOCK from the non-blocking
+                            // listener on macOS/BSD. A ~200 KB JPEG then fails part-way with
+                            // WouldBlock in write_frame, the client is dropped, and the app
+                            // sees EOF after its 4-byte length prefix (frames=0 loop).
+                            // Force blocking mode; the write timeout bounds a stuck client.
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                            if let Some(frame) = latest.lock().unwrap().clone() {
+                                let _ = write_frame(&mut stream, &frame);
+                            }
+                            let n = frames_sent.fetch_add(0, Ordering::Relaxed);
+                            eprintln!("webcam: preview client connected (frames_sent={n})");
+                            clients.lock().unwrap().push(stream);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(40));
+                        }
+                        Err(_) => {
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                }
+                let _ = std::fs::remove_file(preview_socket_path());
+            })?;
+        }
+
+        // Broadcaster thread.
+        {
+            let clients = clients.clone();
+            let latest = latest.clone();
+            let frames_sent = frames_sent.clone();
+            std::thread::Builder::new().name("webcam-preview-send".into()).spawn(move || {
+                while let Ok(frame) = rx.recv() {
+                    *latest.lock().unwrap() = Some(frame.clone());
+                    let n = frames_sent.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n % 30 == 0 {
+                        eprintln!("webcam: preview frames_sent={n}");
+                    }
+                    let mut list = clients.lock().unwrap();
+                    list.retain_mut(|stream| write_frame(stream, &frame).is_ok());
+                }
+            })?;
+        }
+
+        Ok(Arc::new(Self { tx, latest, stop, frames_sent }))
+    }
+
+    fn send(&self, jpeg: Vec<u8>) {
+        if jpeg.is_empty() {
+            return;
+        }
+        // Drop when busy so the decoder never stalls.
+        if self.tx.try_send(jpeg).is_err() {
+            eprintln!("webcam: preview channel full, dropping frame");
+        }
+    }
+
+    fn shutdown(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        *self.latest.lock().unwrap() = None;
+        let _ = std::fs::remove_file(preview_socket_path());
+    }
+}
+
+fn write_frame(stream: &mut UnixStream, bytes: &[u8]) -> std::io::Result<()> {
+    let len = u32::try_from(bytes.len()).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+    stream.write_all(&len.to_be_bytes())?;
+    stream.write_all(bytes)?;
+    Ok(())
+}
+
+/// Live webcam session state written atomically to `$TMPDIR/smartconnect/webcam-state.json`
+/// so the macOS app can reflect front/back camera, torch, zoom, fps, and errors in real time.
+#[derive(Clone)]
+struct LiveState {
+    running: bool,
+    phase: String,
+    camera_id: i64,
+    torch_on: bool,
+    zoom: i64,
+    zoom_max: i64,
+    quality: String,
+    output: String,
+    preview_enabled: bool,
+    size: String,
+    fps: f64,
+    error: Option<String>,
+}
+
+impl LiveState {
+    fn new(out: &Output, quality: proto::Quality, preview_enabled: bool) -> Self {
+        Self {
+            running: true,
+            phase: "starting".into(),
+            camera_id: 0,
+            torch_on: false,
+            zoom: 0,
+            zoom_max: 8,
+            quality: quality.as_str().into(),
+            output: out.kind_name().into(),
+            preview_enabled,
+            size: String::new(),
+            fps: 0.0,
+            error: None,
+        }
+    }
+
+    fn write(&self) {
+        let facing = if self.camera_id == 1 { "back" } else { "front" };
+        let val = json!({
+            "running": self.running,
+            "phase": self.phase,
+            "cameraId": self.camera_id,
+            "facing": facing,
+            "torchOn": self.torch_on,
+            "zoom": self.zoom,
+            "zoomMax": self.zoom_max,
+            "quality": self.quality,
+            "output": self.output,
+            "previewEnabled": self.preview_enabled,
+            "size": self.size,
+            "fps": (self.fps * 10.0).round() / 10.0,
+            "error": self.error,
+        });
+        let path = state_path();
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, val.to_string()).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
 fn try_lock() -> Result<Option<File>> {
     let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_path())?;
     // SAFETY: flock on an fd we own.
@@ -262,9 +442,26 @@ fn stop_camera_feed() {
     }
 }
 
+/// Builds the GStreamer preview branch (I420 → JPEG → fakesink handoff into `PreviewServer`).
+fn preview_branch_desc((w, h): (i32, i32)) -> String {
+    // Cap preview size at 1920x1080 (the phone sends 1280x720, so this is a ceiling only).
+    let (pw, ph) = if w > 1920 || h > 1080 { (1920, 1080) } else { (w, h) };
+    format!(
+        "queue leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! \
+         videoconvert ! videoscale add-borders=true ! videorate ! \
+         video/x-raw,format=I420,width={pw},height={ph},framerate=24/1,pixel-aspect-ratio=1/1 ! \
+         jpegenc quality=90 ! \
+         queue leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! \
+         fakesink name=preview_sink sync=false signal-handoffs=true enable-last-sample=false"
+    )
+}
+
 /// Raw video → fixed size/format/rate (the phone may rotate or change size; a v4l2loopback device
 /// can't change format mid-stream) → leaky queue (a stalled consumer never blocks decoding) → sink.
-fn output_chain(out: &Output, size: (i32, i32)) -> Result<String> {
+fn output_chain(out: &Output, size: (i32, i32), with_preview: bool) -> Result<String> {
+    if *out == Output::Preview {
+        return Ok(preview_branch_desc(size));
+    }
     let (w, h) = if *out == Output::Camera { CAMERA_SIZE } else { size };
     // osxvideosink only takes UYVY (macOS's native '2vuy' camera format); the camera feed takes BGRA.
     let default_format = match out {
@@ -279,14 +476,54 @@ fn output_chain(out: &Output, size: (i32, i32)) -> Result<String> {
         // and an exhausted pool would stall the whole pipeline until then.
         Output::PipeWire => "pipewiresink name=sink mode=provide use-bufferpool=false sync=false client-name=smartconnect-webcam".into(),
         Output::Camera => format!("fdsink name=sink fd={} sync=false", camera_feed_fd((w, h))?),
+        Output::Preview => unreachable!(),
         Output::Window => format!("{} name=sink sync=false", window_sink()),
         Output::Discard => "fakesink name=sink sync=false".into(),
     };
-    Ok(format!(
-        "videoconvert ! videoscale add-borders=true ! videorate ! \
-         video/x-raw,format={format},width={w},height={h},framerate=30/1,pixel-aspect-ratio=1/1 ! \
-         queue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! {sink}"
-    ))
+    let main_branch = format!(
+        "queue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! \
+         videoconvert ! videoscale add-borders=true ! videorate ! \
+         video/x-raw,format={format},width={w},height={h},framerate=30/1,pixel-aspect-ratio=1/1 ! {sink}"
+    );
+    if with_preview {
+        Ok(format!(
+            "tee name=t \
+             t. ! {main_branch} \
+             t. ! {}",
+            preview_branch_desc(size)
+        ))
+    } else {
+        Ok(main_branch)
+    }
+}
+
+fn attach_preview_sink(bin: &gst::Bin, preview: Option<&Arc<PreviewServer>>) {
+    let Some(preview) = preview else { return };
+    let Some(sink) = bin.by_name("preview_sink") else {
+        eprintln!("webcam: preview_sink not found in pipeline — in-app preview will not receive frames");
+        return;
+    };
+    eprintln!("webcam: preview_sink found, connecting handoff signal");
+    let p = Arc::clone(preview);
+    let first = Arc::new(AtomicBool::new(true));
+    sink.connect("handoff", false, move |args| {
+        let buffer = match args[1].get::<gst::Buffer>() {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("webcam: handoff buffer get failed: {e}");
+                return None;
+            }
+        };
+        let Ok(map) = buffer.map_readable() else {
+            eprintln!("webcam: handoff buffer map_readable failed");
+            return None;
+        };
+        if first.swap(false, Ordering::Relaxed) {
+            eprintln!("webcam: first preview handoff, {} bytes", map.len());
+        }
+        p.send(map.as_slice().to_vec());
+        None
+    });
 }
 
 fn configure_sink(bin: &gst::Bin, out: &Output) {
@@ -335,11 +572,17 @@ impl Stats {
         });
     }
 
-    fn line(&self, secs: f64) -> String {
+    fn metrics(&self, secs: f64) -> (u64, f64, String) {
         let total = self.frames.load(Ordering::Relaxed);
         let new = total - self.printed_frames.swap(total, Ordering::Relaxed);
         let size = self.size.lock().unwrap().map_or("?".into(), |(w, h)| format!("{w}x{h}"));
-        format!("frames: {total} total, {:.1} fps, decoded size {size}", new as f64 / secs)
+        let fps = new as f64 / secs.max(0.001);
+        (total, fps, size)
+    }
+
+    fn line(&self, secs: f64) -> String {
+        let (total, fps, size) = self.metrics(secs);
+        format!("frames: {total} total, {fps:.1} fps, decoded size {size}")
     }
 }
 
@@ -364,11 +607,19 @@ struct Rtc {
     st: Mutex<RtcState>,
     out: Output,
     size: (i32, i32),
+    preview: Option<Arc<PreviewServer>>,
     stats: Arc<Stats>,
 }
 
 impl Rtc {
-    fn new(d: Arc<Daemon>, out: Output, size: (i32, i32), phone_ip: Option<Ipv4Addr>, quality: proto::Quality) -> Result<Arc<Self>> {
+    fn new(
+        d: Arc<Daemon>,
+        out: Output,
+        size: (i32, i32),
+        phone_ip: Option<Ipv4Addr>,
+        quality: proto::Quality,
+        preview: Option<Arc<PreviewServer>>,
+    ) -> Result<Arc<Self>> {
         let pipeline = gst::Pipeline::with_name("smartconnect-webcam");
         let webrtc = gst::ElementFactory::make("webrtcbin").property_from_str("bundle-policy", "max-bundle").build()?;
         pipeline.add(&webrtc)?;
@@ -380,6 +631,7 @@ impl Rtc {
             st: Mutex::new(RtcState { phone_ip, ..Default::default() }),
             out,
             size,
+            preview,
             stats: Arc::default(),
         });
         let w = Arc::downgrade(&rtc);
@@ -435,10 +687,11 @@ impl Rtc {
         let desc = format!(
             "queue ! rtph264depay ! h264parse ! {} name=dec ! {}",
             pick_decoder(),
-            output_chain(&self.out, self.size)?
+            output_chain(&self.out, self.size, self.preview.is_some())?
         );
         let bin = gst::parse::bin_from_description(&desc, true)?;
         configure_sink(&bin, &self.out);
+        attach_preview_sink(&bin, self.preview.as_ref());
         let dec = bin.by_name("dec").context("no decoder")?;
         self.stats.watch(&dec.static_pad("src").context("decoder has no src pad")?);
         self.pipeline.add(&bin)?;
@@ -548,11 +801,28 @@ struct Session {
     /// `o=` session id and version of the offer the current `rtc` answered.
     offer_origin: Option<(String, u64)>,
     quality: proto::Quality,
+    preview: Option<Arc<PreviewServer>>,
+    live: LiveState,
 }
 
 impl Session {
-    fn new(d: Arc<Daemon>, out: Output, size: (i32, i32), phase: Phase, quality: proto::Quality) -> Self {
+    fn new(
+        d: Arc<Daemon>,
+        out: Output,
+        size: (i32, i32),
+        phase: Phase,
+        quality: proto::Quality,
+        preview: Option<Arc<PreviewServer>>,
+    ) -> Self {
         let now = Instant::now();
+        let mut live = LiveState::new(&out, quality, preview.is_some());
+        live.phase = match phase {
+            Phase::Requested => "requested",
+            Phase::Starting => "starting",
+            Phase::Streaming => "streaming",
+        }
+        .into();
+        live.write();
         Session {
             d,
             out,
@@ -565,6 +835,8 @@ impl Session {
             early_remote: Vec::new(),
             offer_origin: None,
             quality,
+            preview,
+            live,
         }
     }
 
@@ -572,6 +844,13 @@ impl Session {
         println!("phase: {phase:?}");
         self.phase = phase;
         self.since = Instant::now();
+        self.live.phase = match phase {
+            Phase::Requested => "requested",
+            Phase::Starting => "starting",
+            Phase::Streaming => "streaming",
+        }
+        .into();
+        self.live.write();
     }
 
     fn on_phone(&mut self, msg: Phone) -> Flow {
@@ -618,7 +897,15 @@ impl Session {
                     println!("the phone started a new WebRTC session");
                     old.close();
                 }
-                match Rtc::new(self.d.clone(), self.out.clone(), self.size, ip, self.quality).and_then(|rtc| {
+                match Rtc::new(
+                    self.d.clone(),
+                    self.out.clone(),
+                    self.size,
+                    ip,
+                    self.quality,
+                    self.preview.clone(),
+                )
+                .and_then(|rtc| {
                     rtc.answer(&sdp)?;
                     Ok(rtc)
                 }) {
@@ -652,10 +939,21 @@ impl Session {
                 }
             }
             Phone::Heartbeat => {}
-            Phone::CameraState(v) => println!("{}", proto::describe_camera_state(&v)),
+            Phone::CameraState(v) => {
+                println!("{}", proto::describe_camera_state(&v));
+                if let Some(info) = proto::parse_camera_state(&v) {
+                    self.live.camera_id = info.camera_id;
+                    self.live.torch_on = info.torch_on;
+                    self.live.zoom = info.zoom;
+                    self.live.zoom_max = info.zoom_max;
+                    self.live.write();
+                }
+            }
             Phone::Stop => return self.finish("the phone stopped the webcam", false, 0),
             Phone::Error { code, about_cmd } => {
-                eprintln!("phone error {code} (about cmd {about_cmd}): {}", proto::error_text(code));
+                let text = proto::error_text(code);
+                eprintln!("phone error {code} (about cmd {about_cmd}): {text}");
+                self.live.error = Some(text.to_owned());
                 return self.finish("phone refused", false, 1);
             }
             Phone::Other(cmd) => println!("phone svc 3 cmd {cmd} (unhandled)"),
@@ -692,7 +990,12 @@ impl Session {
                 return self.finish("the WebRTC connection dropped", true, 1);
             }
             if self.last_stats.elapsed() >= STATS_EVERY {
-                println!("{}", rtc.stats.line(self.last_stats.elapsed().as_secs_f64()));
+                let elapsed = self.last_stats.elapsed().as_secs_f64();
+                let (total, fps, size) = rtc.stats.metrics(elapsed);
+                println!("frames: {total} total, {fps:.1} fps, decoded size {size}");
+                self.live.fps = fps;
+                self.live.size = size;
+                self.live.write();
                 self.last_stats = Instant::now();
             }
         }
@@ -708,11 +1011,21 @@ impl Session {
             println!("{}", rtc.stats.line(self.last_stats.elapsed().as_secs_f64().max(0.001)));
             rtc.close();
         }
+        self.live.running = false;
+        self.live.phase = "stopped".into();
+        self.live.fps = 0.0;
+        if code != 0 && self.live.error.is_none() {
+            self.live.error = Some(why.to_owned());
+        }
+        self.live.write();
+        if let Some(preview) = self.preview.take() {
+            preview.shutdown();
+        }
         Flow::Done(code)
     }
 }
 
-fn run_session(answer_phone: bool, out: Output, size: (i32, i32), quality: proto::Quality) -> Result<i32> {
+fn run_session(answer_phone: bool, out: Output, size: (i32, i32), quality: proto::Quality, want_preview: bool) -> Result<i32> {
     let Some(_lock) = try_lock()? else {
         if answer_phone {
             println!("a webcam session is already running; it answers the phone");
@@ -721,13 +1034,27 @@ fn run_session(answer_phone: bool, out: Output, size: (i32, i32), quality: proto
         bail!("a webcam session is already running (pid {:?}); stop it with --stop", running_pid());
     };
     gst::init()?;
+    let preview = if want_preview || out == Output::Preview {
+        Some(PreviewServer::start()?)
+    } else {
+        None
+    };
     for e in ["webrtcbin", "rtph264depay", "h264parse", "videoconvert", "videoscale", "videorate"] {
         if gst::ElementFactory::find(e).is_none() {
             if answer_phone && let Ok(d) = Daemon::connect() {
                 d.send(proto::error(proto::ERR_NO_DRIVER));
             }
+            if let Some(p) = &preview {
+                p.shutdown();
+            }
             bail!("GStreamer element {e} is missing (install gst-plugins-good/bad)");
         }
+    }
+    if preview.is_some() && gst::ElementFactory::find("jpegenc").is_none() {
+        if let Some(p) = &preview {
+            p.shutdown();
+        }
+        bail!("GStreamer element jpegenc is missing (install gst-plugins-good)");
     }
     let d = Daemon::connect()?;
     let (tx, rx) = mpsc::channel();
@@ -737,18 +1064,18 @@ fn run_session(answer_phone: bool, out: Output, size: (i32, i32), quality: proto
         libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
     }
-    println!("output: {}", out.describe());
+    println!("output: {}{}", out.describe(), if preview.is_some() && out != Output::Preview { " + in-app preview" } else { "" });
     if out == Output::PipeWire {
         println!("(no v4l2loopback device; run with --check for the setup commands)");
     }
     let mut s = if answer_phone {
         println!("answering the phone's webcam request");
         d.send(proto::handshake_reply());
-        Session::new(d, out, size, Phase::Starting, quality)
+        Session::new(d, out, size, Phase::Starting, quality, preview)
     } else {
         println!("asking the phone to start its camera");
         d.send(proto::pc_request());
-        Session::new(d, out, size, Phase::Requested, quality)
+        Session::new(d, out, size, Phase::Requested, quality, preview)
     };
     loop {
         let flow = if STOP.load(Ordering::SeqCst) {
@@ -781,15 +1108,21 @@ fn run_session(answer_phone: bool, out: Output, size: (i32, i32), quality: proto
     }
 }
 
-fn test_pattern(out: Output, size: (i32, i32), secs: u64) -> Result<i32> {
+fn test_pattern(out: Output, size: (i32, i32), secs: u64, want_preview: bool) -> Result<i32> {
     gst::init()?;
+    let preview = if want_preview || out == Output::Preview {
+        Some(PreviewServer::start()?)
+    } else {
+        None
+    };
     println!("test pattern → {} for {secs} s", out.describe());
     let desc = format!(
         "videotestsrc is-live=true pattern=smpte ! video/x-raw,width=1280,height=720,framerate=30/1 ! identity name=dec ! {}",
-        output_chain(&out, size)?
+        output_chain(&out, size, preview.is_some())?
     );
     let pipeline = gst::parse::launch(&desc)?.downcast::<gst::Pipeline>().map_err(|_| anyhow!("not a pipeline"))?;
     configure_sink(pipeline.upcast_ref(), &out);
+    attach_preview_sink(pipeline.upcast_ref(), preview.as_ref());
     let stats = Arc::new(Stats::default());
     stats.watch(&pipeline.by_name("dec").context("no identity")?.static_pad("src").context("no pad")?);
     pipeline.set_state(gst::State::Playing)?;
@@ -813,6 +1146,9 @@ fn test_pattern(out: Output, size: (i32, i32), secs: u64) -> Result<i32> {
     println!("{}", stats.line(last.elapsed().as_secs_f64().max(0.001)));
     pipeline.set_state(gst::State::Null)?;
     stop_camera_feed();
+    if let Some(p) = preview {
+        p.shutdown();
+    }
     Ok(code)
 }
 
@@ -931,11 +1267,13 @@ fn run() -> Result<()> {
     let mut device = std::env::var_os("SMARTCONNECT_WEBCAM_DEVICE").map(PathBuf::from);
     let mut size = (1280, 720);
     let mut number: Option<i64> = None;
-    let mut quality = configured_quality().unwrap_or(proto::Quality::High);
+    let mut quality = configured_quality().unwrap_or(proto::Quality::Max);
+    let mut preview = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--output" => kind = it.next().context("--output needs a value")?.clone(),
+            "--preview" => preview = true,
             "--device" => device = Some(PathBuf::from(it.next().context("--device needs a path")?)),
             "--size" => size = parse_size(it.next().context("--size needs WxH")?)?,
             "--quality" => {
@@ -952,12 +1290,18 @@ fn run() -> Result<()> {
     }
     let code = match mode.as_str() {
         "--start" | "--answer" => {
-            let out = output::choose(&kind, device.as_deref())?;
-            run_session(mode == "--answer", out, size, quality)?
+            let mut out = output::choose(&kind, device.as_deref())?;
+            if mode == "--answer" && kind == "auto" && cfg!(target_os = "macos") {
+                // Default to in-app preview on macOS when answering the phone's tile so it works
+                // even without OBS Virtual Camera installed.
+                out = Output::Preview;
+                preview = true;
+            }
+            run_session(mode == "--answer", out, size, quality, preview)?
         }
         "--stop" => stop_running()?,
         "--check" => check(&output::choose(&kind, device.as_deref())?),
-        "--test-pattern" => test_pattern(output::choose(&kind, device.as_deref())?, size, number.unwrap_or(10).max(1) as u64)?,
+        "--test-pattern" => test_pattern(output::choose(&kind, device.as_deref())?, size, number.unwrap_or(10).max(1) as u64, preview)?,
         "--switch-camera" | "--torch" | "--cameras" | "--zoom" => {
             let msg = match mode.as_str() {
                 "--switch-camera" => proto::camera_command(proto::CMD_SWITCH_CAMERA, None),

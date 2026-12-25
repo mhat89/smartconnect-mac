@@ -1893,7 +1893,10 @@ final class NotificationBannerController: NSObject {
     }
 
     private func layoutStack() {
-        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
+        let mouse = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) })
+            ?? NSScreen.main ?? NSScreen.screens.first
+        guard let screen else { return }
         let visible = screen.visibleFrame
         let margin: CGFloat = 16
         let gap: CGFloat = 10
@@ -1937,12 +1940,18 @@ final class NotificationBridge: NSObject {
         while true {
             // Like the status subscription, this connection is long-lived and mostly idle.
             if let fd = UnixSocket.connect(path: Paths.notificationsSocket, timeout: 0) {
+                NSLog("SmartConnect: notifications: connected to \(Paths.notificationsSocket)")
                 while let line = UnixSocket.readLine(from: fd) {
-                    guard let data = line.data(using: .utf8),
-                          let frame = try? JSONDecoder().decode(NotificationFrame.self, from: data) else { continue }
-                    DispatchQueue.main.async { @MainActor in self.present(frame) }
+                    guard let data = line.data(using: .utf8) else { continue }
+                    do {
+                        let frame = try JSONDecoder().decode(NotificationFrame.self, from: data)
+                        DispatchQueue.main.async { @MainActor in self.present(frame) }
+                    } catch {
+                        NSLog("SmartConnect: notifications: failed to decode frame: \(error)")
+                    }
                 }
                 close(fd)
+                NSLog("SmartConnect: notifications: disconnected from daemon socket")
             }
             Thread.sleep(forTimeInterval: 1.5)
         }
@@ -3297,27 +3306,111 @@ final class WebcamController: ObservableObject {
     static let shared = WebcamController()
 
     @Published private(set) var running = false
+    @Published private(set) var available = false
     @Published private(set) var zoom = 0
+    @Published private(set) var maxZoom = 8
+    /// Android cameraId: 0 = front, 1 = back (reported by `cmd 5` via `webcam-state.json`).
+    @Published private(set) var cameraId = 0
+    @Published private(set) var torchOn = false
+    @Published private(set) var phase = "idle"
+    @Published private(set) var fps: Double = 0
+    @Published private(set) var decodedSize = ""
+    @Published private(set) var frame: NSImage?
+    @Published var quality: String = UserDefaults.standard.string(forKey: "webcamQuality") ?? "max" {
+        didSet {
+            UserDefaults.standard.set(quality, forKey: "webcamQuality")
+            Self.saveQualityConfig(quality)
+        }
+    }
+    /// Output mode: `preview` (in-app / pop-out, no OBS needed), `window` (native video window +
+    /// in-app preview), or `camera` (OBS Virtual Camera + in-app preview).
+    @Published var outputMode: String = UserDefaults.standard.string(forKey: "webcamOutputMode") ?? "preview" {
+        didSet {
+            UserDefaults.standard.set(outputMode, forKey: "webcamOutputMode")
+        }
+    }
+    @Published var mirrored: Bool = UserDefaults.standard.object(forKey: "webcamMirrored") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(mirrored, forKey: "webcamMirrored")
+        }
+    }
     @Published var message: String?
-    private var timer: Timer?
-    /// The phone's in-app camera reports `zoom.max` 8 (docs/protocol/webcam.md).
-    let maxZoom = 8
 
-    private var binary: String {
-        let bundled = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/smartconnect-webcam").path
-        return FileManager.default.isExecutableFile(atPath: bundled) ? bundled : "smartconnect-webcam"
+    private var timer: Timer?
+    private var previewActive = false
+    private var previewThreadRunning = false
+
+    private init() {
+        if let saved = Self.loadQualityConfig() {
+            quality = saved
+        }
+        refresh()
+    }
+
+    var facingLabel: String { cameraId == 1 ? "Back" : "Front" }
+
+    /// Resolves `smartconnect-webcam` from the app bundle first, then `$PATH`.
+    /// Returns `nil` when the optional helper was not built (GStreamer missing at build time).
+    private var binaryURL: URL? {
+        let bundled = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/smartconnect-webcam")
+        if FileManager.default.isExecutableFile(atPath: bundled.path) {
+            return bundled
+        }
+        let pathEnv = ProcessInfo.processInfo.environment["PATH"] ?? "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
+        for dir in pathEnv.split(separator: ":") {
+            let candidate = URL(fileURLWithPath: String(dir)).appendingPathComponent("smartconnect-webcam")
+            if FileManager.default.isExecutableFile(atPath: candidate.path) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    static let missingBinaryHint =
+        "smartconnect-webcam is not built. Install the GStreamer development .pkg (gstreamer-1.0-devel-*.pkg) or brew install gstreamer libnice-gstreamer, then rebuild."
+
+    private static var runtimeDir: URL {
+        let tmp = ProcessInfo.processInfo.environment["TMPDIR"] ?? NSTemporaryDirectory()
+        return URL(fileURLWithPath: tmp).appendingPathComponent("smartconnect")
     }
 
     /// Same file the helper locks (`$TMPDIR/smartconnect/smartconnect-webcam.lock`).
     private var lockPath: String {
-        let tmp = ProcessInfo.processInfo.environment["TMPDIR"] ?? NSTemporaryDirectory()
-        return URL(fileURLWithPath: tmp).appendingPathComponent("smartconnect/smartconnect-webcam.lock").path
+        Self.runtimeDir.appendingPathComponent("smartconnect-webcam.lock").path
+    }
+
+    private var statePath: URL {
+        Self.runtimeDir.appendingPathComponent("webcam-state.json")
+    }
+
+    private static var previewSocketPath: String {
+        runtimeDir.appendingPathComponent("webcam-preview.sock").path
+    }
+
+    private static var configPath: URL {
+        Paths.appSupport.appendingPathComponent("webcam.json")
+    }
+
+    private static func loadQualityConfig() -> String? {
+        guard let data = try? Data(contentsOf: configPath),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let q = obj["quality"] as? String else { return nil }
+        return ["low", "medium", "high", "max"].contains(q) ? q : nil
+    }
+
+    private static func saveQualityConfig(_ q: String) {
+        try? FileManager.default.createDirectory(at: Paths.appSupport, withIntermediateDirectories: true)
+        if let data = try? JSONSerialization.data(withJSONObject: ["quality": q], options: [.prettyPrinted]) {
+            try? data.write(to: configPath, options: .atomic)
+        }
     }
 
     func startPolling() {
         refresh()
         guard timer == nil else { return }
-        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.refresh() }
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            self?.refresh()
+        }
     }
 
     func stopPolling() {
@@ -3325,8 +3418,112 @@ final class WebcamController: ObservableObject {
         timer = nil
     }
 
+    /// Starts reading length-prefixed JPEG frames from `webcam-preview.sock` while a session runs.
+    private func ensurePreviewReader() {
+        previewActive = true
+        guard !previewThreadRunning else { return }
+        previewThreadRunning = true
+        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+            self?.previewLoop()
+        }
+    }
+
+    private func stopPreviewReader() {
+        previewActive = false
+    }
+
+    private func previewLoop() {
+        var framesReceived = 0
+        defer {
+            DispatchQueue.main.async {
+                self.previewThreadRunning = false
+            }
+        }
+        NSLog("SmartConnect: webcam preview loop starting, socket=%@", Self.previewSocketPath as NSString)
+        while previewActive {
+            guard let fd = UnixSocket.connect(path: Self.previewSocketPath, timeout: 0) else {
+                Thread.sleep(forTimeInterval: 0.25)
+                continue
+            }
+            NSLog("SmartConnect: webcam preview connected to socket")
+            while previewActive {
+                guard let lenBytes = Self.readExact(fd: fd, count: 4) else {
+                    NSLog("SmartConnect: webcam preview read length failed (peer closed?)")
+                    break
+                }
+                let len = lenBytes.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+                guard len > 0 && len < 8_000_000,
+                      let jpeg = Self.readExact(fd: fd, count: Int(len)) else {
+                    if len == 0 || len >= 8_000_000 { break }
+                    continue
+                }
+                framesReceived += 1
+                if framesReceived % 30 == 1 {
+                    NSLog("SmartConnect: webcam preview frame #%d, %d bytes", framesReceived, len)
+                }
+                guard let image = NSImage(data: Data(jpeg)) else {
+                    NSLog("SmartConnect: webcam preview NSImage(data:) failed for %d-byte JPEG", len)
+                    continue
+                }
+                DispatchQueue.main.async {
+                    self.frame = image
+                }
+            }
+            close(fd)
+            NSLog("SmartConnect: webcam preview socket closed (frames=%d)", framesReceived)
+            if previewActive {
+                Thread.sleep(forTimeInterval: 0.2)
+            }
+        }
+        NSLog("SmartConnect: webcam preview loop exiting")
+    }
+
+    /// Reads exactly `count` bytes from `fd`. Retries on `EINTR` / `EAGAIN` / `EWOULDBLOCK`
+    /// (the unix socket inherits non-blocking from the listener) with a bounded deadline so a
+    /// genuinely closed peer still surfaces as `nil`.
+    private static func readExact(fd: Int32, count: Int) -> [UInt8]? {
+        var buf = [UInt8](repeating: 0, count: count)
+        var off = 0
+        // 5 s wall-clock deadline for the whole read; the phone sends ~30 fps so each
+        // length+frame should arrive well within that.
+        let deadline = DispatchTime.now() + .seconds(5)
+        while off < count {
+            let n = buf.withUnsafeMutableBytes { raw in
+                Darwin.read(fd, raw.baseAddress!.advanced(by: off), count - off)
+            }
+            if n > 0 {
+                off += n
+                continue
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                if errno == EAGAIN || errno == EWOULDBLOCK {
+                    if DispatchTime.now() >= deadline { return nil }
+                    Thread.sleep(forTimeInterval: 0.01)
+                    continue
+                }
+                return nil
+            }
+            // n == 0: peer closed the socket.
+            return nil
+        }
+        return buf
+    }
+
     /// A running session holds an exclusive flock on the lock file.
     func refresh() {
+        let hasBin = binaryURL != nil
+        if hasBin != available {
+            available = hasBin
+        }
+        if !hasBin {
+            if message == nil { message = Self.missingBinaryHint }
+            if running { resetStoppedState() }
+            return
+        } else if message == Self.missingBinaryHint {
+            message = nil
+        }
+
         let fd = open(lockPath, O_RDONLY)
         var held = false
         if fd >= 0 {
@@ -3335,26 +3532,113 @@ final class WebcamController: ObservableObject {
         }
         if held != running {
             running = held
-            if !held { zoom = 0 }
+            if held {
+                phase = "starting"
+                ensurePreviewReader()
+            } else {
+                resetStoppedState()
+            }
+        } else if held {
+            ensurePreviewReader()
+        }
+        readStateFile(running: held)
+    }
+
+    private func resetStoppedState() {
+        running = false
+        zoom = 0
+        torchOn = false
+        fps = 0
+        decodedSize = ""
+        phase = "idle"
+        frame = nil
+        stopPreviewReader()
+    }
+
+    private func readStateFile(running: Bool) {
+        guard let data = try? Data(contentsOf: statePath),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return
+        }
+        if running {
+            if let p = obj["phase"] as? String { phase = p }
+            if let cid = (obj["cameraId"] as? NSNumber)?.intValue { cameraId = cid }
+            if let t = obj["torchOn"] as? Bool { torchOn = t }
+            if let z = (obj["zoom"] as? NSNumber)?.intValue { zoom = z }
+            if let zm = (obj["zoomMax"] as? NSNumber)?.intValue, zm > 0 { maxZoom = zm }
+            if let f = (obj["fps"] as? NSNumber)?.doubleValue { fps = f }
+            if let sz = obj["size"] as? String { decodedSize = sz }
+            if let err = obj["error"] as? String, !err.isEmpty {
+                message = err
+            }
+        } else if let err = obj["error"] as? String, !err.isEmpty, phase == "idle" {
+            // Keep last session error visible until the user retries.
+            if message == nil || message == "Asking the phone to start its camera…" {
+                message = err
+            }
         }
     }
 
-    func start() {
+    @MainActor
+    func start(output: String? = nil, quality: String? = nil) {
+        guard binaryURL != nil else {
+            available = false
+            message = Self.missingBinaryHint
+            return
+        }
+        if DaemonClient.shared.status?.connected != true {
+            message = "Connect your phone first to start its camera."
+            return
+        }
+        if let output { outputMode = output }
+        if let quality { self.quality = quality }
+        frame = nil
+        phase = "requested"
         message = "Asking the phone to start its camera…"
-        run(["--start"], wait: false)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.refresh() }
+        // --preview tells smartconnect-webcam to also stream MJPEG frames to the in-app
+        // preview socket. Always pass it for any output mode that can show an in-app preview
+        // (preview / camera / window / auto). "auto" may resolve to V4l2 or PipeWire, both of
+        // which benefit from the tee'd preview branch.
+        var args = ["--start", "--output", outputMode, "--quality", self.quality]
+        if outputMode == "preview" || outputMode == "camera"
+            || outputMode == "window" || outputMode == "auto"
+        {
+            args.append("--preview")
+        }
+        NSLog("SmartConnect: webcam start args=%@ binary=%@ previewSocket=%@", args.joined(separator: " ") as NSString, binaryURL?.path ?? "nil" as NSString, Self.previewSocketPath as NSString)
+        ensurePreviewReader()
+        run(args, wait: false)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.refresh() }
     }
 
     func stop() {
-        run(["--stop"]) { _ in self.message = nil }
+        stopPreviewReader()
+        run(["--stop"]) { _ in
+            self.message = nil
+            self.resetStoppedState()
+        }
     }
 
     func switchCamera() {
         run(["--switch-camera"])
         zoom = 0 // the phone resets zoom when it switches
+        cameraId = cameraId == 0 ? 1 : 0
     }
 
-    func toggleTorch() { run(["--torch"]) }
+    func setCamera(_ targetId: Int) {
+        guard running else {
+            cameraId = targetId
+            return
+        }
+        if cameraId != targetId {
+            switchCamera()
+        }
+    }
+
+    func toggleTorch() {
+        run(["--torch"])
+        torchOn.toggle()
+    }
 
     func setZoom(_ level: Int) {
         zoom = min(max(level, 0), maxZoom)
@@ -3362,11 +3646,19 @@ final class WebcamController: ObservableObject {
     }
 
     private func run(_ args: [String], wait: Bool = true, done: ((Int32) -> Void)? = nil) {
+        guard let url = binaryURL else {
+            available = false
+            message = Self.missingBinaryHint
+            done?(1)
+            return
+        }
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: binary)
+        p.executableURL = url
         p.arguments = args
         // Same log as sessions the daemon starts for the phone's tile.
-        let log = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Logs/SmartConnect/smartconnect-webcam.log")
+        let logDir = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Logs/SmartConnect")
+        try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+        let log = logDir.appendingPathComponent("smartconnect-webcam.log")
         if !FileManager.default.fileExists(atPath: log.path) {
             FileManager.default.createFile(atPath: log.path, contents: nil)
         }
@@ -3378,12 +3670,327 @@ final class WebcamController: ObservableObject {
         p.terminationHandler = { proc in
             DispatchQueue.main.async {
                 if wait && proc.terminationStatus != 0 { self.message = "Webcam command failed (\(args.joined(separator: " ")))" }
-                if !wait { self.message = nil }
+                if !wait && proc.terminationStatus != 0 {
+                    self.readStateFile(running: false)
+                    if self.message == "Asking the phone to start its camera…" || self.message == nil {
+                        self.message = "Webcam failed to start — check smartconnect-webcam.log."
+                    }
+                }
+                if !wait && proc.terminationStatus == 0 { self.message = nil }
                 done?(proc.terminationStatus)
                 self.refresh()
             }
         }
         do { try p.run() } catch { message = "Can't run smartconnect-webcam: \(error.localizedDescription)" }
+    }
+}
+
+/// Manages a standalone resizable pop-out window showing the live phone webcam feed.
+@MainActor
+final class WebcamPopoutController: NSObject, NSWindowDelegate {
+    static let shared = WebcamPopoutController()
+    private var window: NSWindow?
+    private var alwaysOnTop = false
+
+    var isOpen: Bool { window?.isVisible == true }
+
+    func show() {
+        if let w = window {
+            w.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        let view = WebcamPopoutView(
+            onTogglePin: { [weak self] pinned in
+                self?.alwaysOnTop = pinned
+                self?.window?.level = pinned ? .floating : .normal
+            }
+        )
+        .environmentObject(DaemonClient.shared)
+        let host = NSHostingController(rootView: view)
+        let w = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 760, height: 480),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        w.title = "Phone Webcam"
+        w.minSize = NSSize(width: 420, height: 280)
+        w.contentViewController = host
+        w.delegate = self
+        w.isReleasedWhenClosed = false
+        w.setFrameAutosaveName("SmartConnectWebcamPopout")
+        if !w.setFrameUsingName("SmartConnectWebcamPopout") {
+            w.center()
+        }
+        w.level = alwaysOnTop ? .floating : .normal
+        window = w
+        w.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        window = nil
+    }
+}
+
+/// Reusable live video surface used by the Home widget, expanded Full pane, and Pop-out window.
+private struct WebcamLiveCanvas: View {
+    fileprivate var _cam: ObservedObject<WebcamController> = ObservedObject(wrappedValue: WebcamController.shared)
+    private var cam: WebcamController { _cam.wrappedValue }
+    var compact: Bool = false
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: compact ? 12 : 16, style: .continuous)
+                .fill(Color.black.opacity(cam.frame != nil ? 0.92 : 0.08))
+
+            if let image = cam.frame {
+                Image(nsImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: compact ? .fill : .fit)
+                    .scaleEffect(x: (cam.mirrored && cam.cameraId == 0) ? -1 : 1, y: 1)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
+            } else if cam.running {
+                ShimmerBlock(cornerRadius: compact ? 12 : 16)
+                    .overlay {
+                        VStack(spacing: 8) {
+                            ProgressView().controlSize(compact ? .small : .regular)
+                            Text(cam.phase == "requested" ? "Accept on phone if locked…" : "Starting camera feed…")
+                                .font(compact ? .caption2 : .callout)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+            } else {
+                VStack(spacing: compact ? 6 : 10) {
+                    Image(systemName: cam.available ? "web.camera.fill" : "exclamationmark.triangle.fill")
+                        .font(.system(size: compact ? 26 : 42))
+                        .foregroundStyle(cam.available ? HomeTile.webcam.tint.opacity(0.85) : Color.orange)
+                    if !compact {
+                        Text(cam.available ? "Live phone camera" : "Webcam helper missing")
+                            .font(.headline)
+                        Text(cam.message ?? "Tap Start to preview live video here or pop out a window.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 360)
+                    } else {
+                        Text(cam.available ? "Tap to open live view" : "Rebuild with GStreamer")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                }
+                .padding(compact ? 10 : 24)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: compact ? 12 : 16, style: .continuous))
+        .overlay(alignment: .topLeading) {
+            if cam.running {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(cam.frame != nil ? Color.red : Color.orange)
+                        .frame(width: 7, height: 7)
+                    Text(cam.frame != nil ? "LIVE · \(cam.facingLabel)" : "CONNECTING")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Capsule().fill(Color.black.opacity(0.58)))
+                .padding(compact ? 8 : 12)
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if cam.running && !compact && !cam.decodedSize.isEmpty {
+                Text("\(cam.decodedSize) · \(String(format: "%.0f", cam.fps)) fps")
+                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(Color.black.opacity(0.58)))
+                    .padding(12)
+            }
+        }
+    }
+}
+
+/// Shared camera & video control bar for the expanded Webcam pane and the Pop-out window.
+private struct WebcamControlBar: View {
+    fileprivate var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
+    private var daemon: DaemonClient { _daemon.wrappedValue }
+    fileprivate var _cam: ObservedObject<WebcamController> = ObservedObject(wrappedValue: WebcamController.shared)
+    private var cam: WebcamController { _cam.wrappedValue }
+    var showPopout: Bool = true
+    var onTogglePin: ((Bool) -> Void)? = nil
+    fileprivate var _pinned: State<Bool> = State(initialValue: false)
+
+    private var connected: Bool { daemon.status?.connected == true }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Button {
+                    cam.running ? cam.stop() : cam.start()
+                } label: {
+                    Label(cam.running ? "Stop" : "Start",
+                          systemImage: cam.running ? "stop.fill" : "play.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(cam.running ? .red : HomeTile.webcam.tint)
+                .controlSize(.small)
+                .disabled(!cam.available || (!cam.running && !connected))
+
+                Picker("Camera", selection: Binding(
+                    get: { cam.cameraId },
+                    set: { cam.setCamera($0) }
+                )) {
+                    Text("Front").tag(0)
+                    Text("Back").tag(1)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 132)
+                .help("Choose front or back camera")
+
+                Picker("Video quality", selection: Binding(
+                    get: { cam.quality },
+                    set: { q in
+                        cam.quality = q
+                    }
+                )) {
+                    Text("Low (1.5M)").tag("low")
+                    Text("Medium (4M)").tag("medium")
+                    Text("High (8M)").tag("high")
+                    Text("Max (15M)").tag("max")
+                }
+                .pickerStyle(.menu)
+                .frame(width: 122)
+                .controlSize(.small)
+                .help("Video bitrate quality (applies on next start)")
+
+                Picker("Output", selection: Binding(
+                    get: { cam.outputMode },
+                    set: { mode in cam.outputMode = mode }
+                )) {
+                    Text("In-app").tag("preview")
+                    Text("Native window").tag("window")
+                    Text("OBS Virtual Cam").tag("camera")
+                }
+                .pickerStyle(.menu)
+                .frame(width: 134)
+                .controlSize(.small)
+                .help("Where decoded video goes")
+
+                Spacer(minLength: 4)
+
+                if let onTogglePin {
+                    Button {
+                        let next = !_pinned.wrappedValue
+                        _pinned.wrappedValue = next
+                        onTogglePin(next)
+                    } label: {
+                        Image(systemName: _pinned.wrappedValue ? "pin.fill" : "pin")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Always on top")
+                } else if showPopout {
+                    Button {
+                        WebcamPopoutController.shared.show()
+                    } label: {
+                        Label("Pop out", systemImage: "macwindow.on.rectangle")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Open live camera in a floating window")
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button { cam.toggleTorch() } label: {
+                    Label(cam.torchOn ? "Light on" : "Light",
+                          systemImage: cam.torchOn ? "flashlight.on.fill" : "flashlight.off.fill")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(!cam.running)
+
+                Button { cam.mirrored.toggle() } label: {
+                    Label("Mirror", systemImage: "arrow.left.and.right.righttriangle.left.righttriangle.right")
+                }
+                .buttonStyle(.bordered)
+                .tint(cam.mirrored ? .accentColor : nil)
+                .controlSize(.small)
+                .help("Flip front camera horizontally")
+
+                HStack(spacing: 4) {
+                    Button { cam.setZoom(cam.zoom - 1) } label: { Image(systemName: "minus.magnifyingglass") }
+                        .disabled(!cam.running || cam.zoom <= 0)
+                    Text("\(cam.zoom)×")
+                        .font(.caption.monospacedDigit())
+                        .frame(minWidth: 22)
+                    Button { cam.setZoom(cam.zoom + 1) } label: { Image(systemName: "plus.magnifyingglass") }
+                        .disabled(!cam.running || cam.zoom >= cam.maxZoom)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Spacer(minLength: 4)
+
+                if let msg = cam.message, !msg.isEmpty {
+                    Text(msg)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                } else if cam.running {
+                    Text(cam.outputMode == "camera" ? "In-app + OBS Virtual Camera" : "720p · 30 fps live")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+}
+
+/// Full-pane Webcam view inside the main window (`HomeExpandedPane` `.tile(.webcam)`).
+private struct WebcamPane: View {
+    fileprivate var _cam: ObservedObject<WebcamController> = ObservedObject(wrappedValue: WebcamController.shared)
+    private var cam: WebcamController { _cam.wrappedValue }
+
+    var body: some View {
+        VStack(spacing: 12) {
+            WebcamLiveCanvas(compact: false)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            WebcamControlBar(showPopout: true)
+                .padding(.horizontal, 4)
+        }
+        .onAppear { cam.startPolling() }
+        .onDisappear {
+            if !WebcamPopoutController.shared.isOpen {
+                cam.stopPolling()
+            }
+        }
+    }
+}
+
+/// Standalone floating pop-out window content.
+private struct WebcamPopoutView: View {
+    fileprivate var _cam: ObservedObject<WebcamController> = ObservedObject(wrappedValue: WebcamController.shared)
+    private var cam: WebcamController { _cam.wrappedValue }
+    let onTogglePin: (Bool) -> Void
+
+    var body: some View {
+        VStack(spacing: 10) {
+            WebcamLiveCanvas(compact: false)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            WebcamControlBar(showPopout: false, onTogglePin: onTogglePin)
+        }
+        .padding(12)
+        .frame(minWidth: 420, minHeight: 280)
+        .onAppear { cam.startPolling() }
     }
 }
 
@@ -3403,10 +4010,18 @@ struct WebcamControls: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .disabled(!cam.available && !cam.running)
+
+                Button { WebcamPopoutController.shared.show() } label: {
+                    Image(systemName: "macwindow.on.rectangle")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Open live camera window")
 
                 if cam.running {
                     Button { cam.switchCamera() } label: { Image(systemName: "arrow.triangle.2.circlepath.camera") }
-                        .help("Front / back camera")
+                        .help("Front / back camera (\(cam.facingLabel))")
                     Button { cam.toggleTorch() } label: { Image(systemName: "flashlight.on.fill") }
                         .help("Light")
                     Button { cam.setZoom(cam.zoom - 1) } label: { Image(systemName: "minus.magnifyingglass") }
@@ -3420,8 +4035,8 @@ struct WebcamControls: View {
             }
             .controlSize(.small)
             Text(cam.message ?? (cam.running
-                ? "Pick “OBS Virtual Camera” in your video app."
-                : "Use the phone camera as this Mac's webcam."))
+                ? "Live (\(cam.facingLabel)) · \(cam.outputMode == "camera" ? "In-app + OBS" : "In-app preview")."
+                : "Use the phone camera live in-app or in a window."))
                 .font(.caption).foregroundStyle(.secondary).lineLimit(2)
         }
         .onAppear { cam.startPolling() }
@@ -3969,12 +4584,13 @@ extension View {
 // MARK: - Home (bento dashboard)
 
 private enum HomeTile: String, CaseIterable, Hashable, Sendable {
-    case apps, gallery, files, send, notifications
+    case apps, gallery, webcam, files, send, notifications
 
     var title: String {
         switch self {
         case .apps: return "App streaming"
         case .gallery: return "Gallery"
+        case .webcam: return "Webcam"
         case .files: return "Files"
         case .send: return "Send files"
         case .notifications: return "Notifications"
@@ -3985,6 +4601,7 @@ private enum HomeTile: String, CaseIterable, Hashable, Sendable {
         switch self {
         case .apps: return "play.rectangle.fill"
         case .gallery: return "photo.on.rectangle"
+        case .webcam: return "web.camera.fill"
         case .files: return "folder.fill"
         case .send: return "paperplane.fill"
         case .notifications: return "bell.fill"
@@ -3995,6 +4612,7 @@ private enum HomeTile: String, CaseIterable, Hashable, Sendable {
         switch self {
         case .apps: return Color(red: 0.24, green: 0.50, blue: 0.96)
         case .gallery: return Color(red: 0.69, green: 0.36, blue: 0.92)
+        case .webcam: return Color(red: 0.90, green: 0.28, blue: 0.40)
         case .files: return Color(red: 0.18, green: 0.62, blue: 0.85)
         case .send: return Color(red: 0.13, green: 0.69, blue: 0.51)
         case .notifications: return Color(red: 0.96, green: 0.54, blue: 0.18)
@@ -4152,6 +4770,8 @@ private struct HomeDashboard: View {
     private var store: GalleryStore { _store.wrappedValue }
     fileprivate var _storage: ObservedObject<PhoneStorageStore> = ObservedObject(wrappedValue: PhoneStorageStore.shared)
     private var storage: PhoneStorageStore { _storage.wrappedValue }
+    fileprivate var _cam: ObservedObject<WebcamController> = ObservedObject(wrappedValue: WebcamController.shared)
+    private var cam: WebcamController { _cam.wrappedValue }
 
     let namespace: Namespace.ID
     let onOpen: (HomeTile) -> Void
@@ -4181,6 +4801,7 @@ private struct HomeDashboard: View {
             host.requestAppsIfStale()
             if daemon.status?.connected == true {
                 store.load(refresh: false, daemonConnected: true)
+                Task { await storage.refresh() }
             } else if store.items.isEmpty {
                 store.load(refresh: false, daemonConnected: false)
             }
@@ -4189,6 +4810,9 @@ private struct HomeDashboard: View {
             if isConnected {
                 host.requestAppsIfStale()
                 store.load(refresh: false, daemonConnected: true)
+                Task { await storage.refresh() }
+            } else {
+                Task { await storage.refresh() }
             }
         }
     }
@@ -4209,6 +4833,10 @@ private struct HomeDashboard: View {
                         galleryPreview
                     }
                     .frame(height: 210)
+                    HomeTileCard(tile: .webcam, namespace: namespace, action: { onOpen(.webcam) }) {
+                        webcamPreview
+                    }
+                    .frame(height: 200)
                     HomeTileCard(tile: .files, namespace: namespace, action: { onOpen(.files) }) {
                         filesPreview
                     }
@@ -4242,21 +4870,26 @@ private struct HomeDashboard: View {
                     .frame(width: rightWidth, height: topHeight)
                 }
                 HStack(spacing: gap) {
-                    let thirdWidth = max((width - gap * 2) / 3, 1)
+                    let quarterWidth = max((width - gap * 3) / 4, 1)
+                    HomeTileCard(tile: .webcam, namespace: namespace, action: { onOpen(.webcam) }) {
+                        webcamPreview
+                    }
+                    .frame(width: quarterWidth, height: bottomHeight)
+
                     HomeTileCard(tile: .files, namespace: namespace, action: { onOpen(.files) }) {
                         filesPreview
                     }
-                    .frame(width: thirdWidth, height: bottomHeight)
+                    .frame(width: quarterWidth, height: bottomHeight)
 
                     HomeTileCard(tile: .send, namespace: namespace, action: { onOpen(.send) }) {
                         sendPreview
                     }
-                    .frame(width: thirdWidth, height: bottomHeight)
+                    .frame(width: quarterWidth, height: bottomHeight)
 
                     HomeTileCard(tile: .notifications, namespace: namespace, action: { onOpen(.notifications) }) {
                         notificationsPreview
                     }
-                    .frame(width: thirdWidth, height: bottomHeight)
+                    .frame(width: quarterWidth, height: bottomHeight)
                 }
             }
         }
@@ -4314,16 +4947,20 @@ private struct HomeDashboard: View {
         VStack(alignment: .leading, spacing: 10) {
             tileHeader(.gallery, subtitle: {
                 if !connected { return "Connect your phone to browse" }
-                if store.items.isEmpty { return store.loading ? "Loading gallery…" : "Photos & videos from \(phoneName)" }
+                if store.items.isEmpty {
+                    return store.loading ? "Loading gallery…" : "Photos & videos from \(phoneName)"
+                }
                 return "\(store.items.count) items on \(phoneName)"
             }())
             Group {
-                if store.items.isEmpty {
+                if store.items.isEmpty && connected && (store.loading || store.error == nil) {
+                    ShimmerMosaicGrid()
+                } else if store.items.isEmpty {
                     VStack(spacing: 6) {
                         Image(systemName: "photo.on.rectangle")
                             .font(.system(size: 28))
                             .foregroundStyle(HomeTile.gallery.tint.opacity(0.85))
-                        Text(connected ? "Your phone photos appear here" : "Connect to load photos")
+                        Text(connected ? (store.error ?? "Your phone photos appear here") : "Connect to load photos")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
@@ -4355,7 +4992,9 @@ private struct HomeDashboard: View {
                                    width: CGFloat, height: CGFloat) -> some View {
         if index < picks.count {
             let item = picks[index]
-            HomeThumbView(path: store.thumbPaths[item.id], isVideo: item.isVideo)
+            HomeThumbView(path: store.thumbPaths[item.id],
+                          isVideo: item.isVideo,
+                          loading: !store.thumbFailed.contains(item.id))
                 .frame(width: width, height: height)
                 .clipped()
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -4367,26 +5006,54 @@ private struct HomeDashboard: View {
         }
     }
 
-    private var filesPreview: some View {
+    private var webcamPreview: some View {
         VStack(alignment: .leading, spacing: 10) {
+            tileHeader(.webcam, subtitle: {
+                if !cam.available { return "GStreamer helper missing" }
+                if cam.running { return "Live · \(cam.facingLabel) camera" }
+                return connected ? "Live preview & pop-out" : "Connect your phone for camera"
+            }())
+            WebcamLiveCanvas(compact: true)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .onAppear { cam.startPolling() }
+    }
+
+    private var filesPreview: some View {
+        let showShimmer = connected
+            && storage.previewEntries.isEmpty
+            && storage.readError == nil
+            && storage.lastError == nil
+            && !storage.userUnmounted
+            && storage.available
+        return VStack(alignment: .leading, spacing: 10) {
             tileHeader(.files, subtitle: {
                 if !connected { return "Connect your phone to browse its files" }
-                if !storage.mounted { return "Tap to mount & browse \(phoneName)" }
+                if !storage.available { return "smartconnect-files helper missing" }
+                if storage.userUnmounted { return "Tap to mount & browse \(phoneName)" }
                 if storage.readError != nil { return "Mounted but unreadable — tap for details" }
-                if storage.volumes.isEmpty { return "Mounting \(phoneName)…" }
+                if storage.lastError != nil && !storage.mounting && storage.previewEntries.isEmpty {
+                    return "Mount failed — tap for details"
+                }
+                if storage.mounting || (storage.mounted && !storage.live) || storage.loadingPreview {
+                    return "Mounting \(phoneName)…"
+                }
+                if !storage.mounted { return "Starting mount for \(phoneName)…" }
                 return "Files & folders on \(phoneName)"
             }())
             Group {
-                if storage.readError != nil {
+                if storage.readError != nil || (storage.lastError != nil && !storage.mounting && storage.previewEntries.isEmpty) {
                     VStack(spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 26))
                             .foregroundStyle(.orange)
-                        Text("Mounted, but not readable")
+                        Text(storage.readError != nil ? "Mounted, but not readable" : "Can't mount phone storage")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                     }
+                } else if showShimmer {
+                    ShimmerMosaicGrid()
                 } else if storage.previewEntries.isEmpty {
                     VStack(spacing: 6) {
                         Image(systemName: "folder.fill")
@@ -4420,7 +5087,7 @@ private struct HomeDashboard: View {
         .task {
             while !Task.isCancelled {
                 await storage.refresh()
-                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
             }
         }
     }
@@ -4574,22 +5241,130 @@ private struct StreamHostTileIcon: View {
     }
 }
 
+/// Animated shimmer placeholder used across the Files and Gallery widgets and grids.
+private struct ShimmerBlock: View {
+    var cornerRadius: CGFloat = 10
+    fileprivate var _phase: State<CGFloat> = State(initialValue: -1.1)
+
+    var body: some View {
+        let phase = _phase.wrappedValue
+        GeometryReader { geo in
+            let w = max(geo.size.width, 1)
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(Color.primary.opacity(0.06))
+                .overlay {
+                    LinearGradient(
+                        stops: [
+                            .init(color: .clear, location: 0.0),
+                            .init(color: Color.primary.opacity(0.10), location: 0.45),
+                            .init(color: Color.primary.opacity(0.16), location: 0.5),
+                            .init(color: Color.primary.opacity(0.10), location: 0.55),
+                            .init(color: .clear, location: 1.0),
+                        ],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                    .frame(width: w * 1.4)
+                    .offset(x: phase * w * 1.4)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        }
+        .onAppear {
+            withAnimation(.linear(duration: 1.25).repeatForever(autoreverses: false)) {
+                _phase.wrappedValue = 1.1
+            }
+        }
+    }
+}
+
+/// 2×2 shimmer skeleton matching the Home Gallery and Files tile mosaics.
+private struct ShimmerMosaicGrid: View {
+    var body: some View {
+        GeometryReader { geo in
+            let cellW = max((geo.size.width - 6) / 2, 1)
+            let cellH = max((geo.size.height - 6) / 2, 1)
+            VStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    ShimmerBlock(cornerRadius: 10).frame(width: cellW, height: cellH)
+                    ShimmerBlock(cornerRadius: 10).frame(width: cellW, height: cellH)
+                }
+                HStack(spacing: 6) {
+                    ShimmerBlock(cornerRadius: 10).frame(width: cellW, height: cellH)
+                    ShimmerBlock(cornerRadius: 10).frame(width: cellW, height: cellH)
+                }
+            }
+        }
+    }
+}
+
+/// Grid shimmer skeleton for the expanded Files browser while a folder loads.
+private struct ShimmerFilesGrid: View {
+    var count: Int = 12
+
+    var body: some View {
+        ScrollView {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 132, maximum: 184), spacing: 12)], spacing: 12) {
+                ForEach(0..<count, id: \.self) { _ in
+                    VStack(spacing: 6) {
+                        ShimmerBlock(cornerRadius: 10)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 96)
+                        ShimmerBlock(cornerRadius: 4)
+                            .frame(height: 10)
+                            .padding(.horizontal, 14)
+                        ShimmerBlock(cornerRadius: 3)
+                            .frame(width: 48, height: 8)
+                    }
+                }
+            }
+            .padding(14)
+        }
+    }
+}
+
+/// Grid shimmer skeleton for the expanded Gallery view while items load.
+private struct ShimmerGalleryGrid: View {
+    var count: Int = 18
+
+    var body: some View {
+        ScrollView {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 128, maximum: 176), spacing: 10)], spacing: 10) {
+                ForEach(0..<count, id: \.self) { _ in
+                    Color.clear
+                        .aspectRatio(1, contentMode: .fit)
+                        .overlay(ShimmerBlock(cornerRadius: 10))
+                }
+            }
+            .padding(.bottom, 12)
+        }
+    }
+}
+
 /// Small square thumbnail for the Gallery tile preview.
 private struct HomeThumbView: View {
     let path: String?
     let isVideo: Bool
+    var loading: Bool = false
 
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                Color.primary.opacity(0.06)
                 if let path, let image = NSImage(contentsOfFile: path) {
+                    Color.primary.opacity(0.06)
                     Image(nsImage: image)
                         .resizable()
                         .aspectRatio(contentMode: .fill)
                         .frame(width: geo.size.width, height: geo.size.height)
                         .clipped()
+                } else if loading {
+                    ShimmerBlock(cornerRadius: 10)
+                        .overlay {
+                            Image(systemName: isVideo ? "video" : "photo")
+                                .font(.caption)
+                                .foregroundStyle(.secondary.opacity(0.45))
+                        }
                 } else {
+                    Color.primary.opacity(0.06)
                     Image(systemName: isVideo ? "video" : "photo")
                         .font(.caption)
                         .foregroundStyle(.secondary.opacity(0.7))
@@ -4813,6 +5588,8 @@ private struct HomeExpandedPane: View {
                     appsContent
                 case .tile(.gallery):
                     GalleryView(embedded: true)
+                case .tile(.webcam):
+                    WebcamPane()
                 case .tile(.files):
                     PhoneFilesPane()
                 case .tile(.send):
@@ -4859,12 +5636,8 @@ private struct SendFilesHomeView: View {
     private var sender: FileSender { _sender.wrappedValue }
     fileprivate var _targeted: State<Bool> = State(initialValue: false)
     private var targeted: Bool { _targeted.wrappedValue }
-    fileprivate var _storage: State<[String: Any]> = State(initialValue: [:])
-    private var storage: [String: Any] { _storage.wrappedValue }
-    fileprivate var _storageBusy: State<Bool> = State(initialValue: false)
-    private var storageBusy: Bool { _storageBusy.wrappedValue }
-    fileprivate var _storageMessage: State<String> = State(initialValue: "")
-    private var storageMessage: String { _storageMessage.wrappedValue }
+    fileprivate var _storage: ObservedObject<PhoneStorageStore> = ObservedObject(wrappedValue: PhoneStorageStore.shared)
+    private var storage: PhoneStorageStore { _storage.wrappedValue }
     fileprivate var _browseVolume: State<PhoneVolume?> = State(initialValue: nil)
     private var browseVolume: PhoneVolume? { _browseVolume.wrappedValue }
 
@@ -4879,9 +5652,11 @@ private struct SendFilesHomeView: View {
 
     /// The phone's storage mounted under `/Volumes` (macFUSE): Finder lists it in the sidebar and
     /// the browser below reads the same volumes, so files and folders show up here too.
-    private var storageMounted: Bool { storage["mounted"] as? Bool ?? false }
-    private var storageAvailable: Bool { storage["available"] as? Bool ?? true }
-    private var storageVolumes: [String] { storage["volumes"] as? [String] ?? [] }
+    private var storageMounted: Bool { storage.mounted }
+    private var storageAvailable: Bool { storage.available }
+    private var storageVolumes: [String] { storage.volumes }
+    private var storageBusy: Bool { storage.busy }
+    private var storageMessage: String { storage.message }
 
     var body: some View {
         ScrollView {
@@ -5068,21 +5843,11 @@ private struct SendFilesHomeView: View {
 
     @MainActor
     private func refreshStorage() async {
-        let reply = await daemon.request("files_status")
-        if reply["mounted"] as? Bool != nil { _storage.wrappedValue = reply }
+        await storage.refresh()
     }
 
     private func toggleStorage() {
-        let command = storageMounted ? "files_unmount" : "files_mount"
-        _storageBusy.wrappedValue = true
-        Task { @MainActor in
-            let reply = await daemon.request(command)
-            if let message = reply["message"] as? String, !message.isEmpty {
-                _storageMessage.wrappedValue = message
-            }
-            if reply["mounted"] as? Bool != nil { _storage.wrappedValue = reply }
-            _storageBusy.wrappedValue = false
-        }
+        Task { await storage.toggle() }
     }
 
     private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
@@ -5224,10 +5989,15 @@ final class PhoneStorageStore: ObservableObject {
     static let shared = PhoneStorageStore()
 
     @Published private(set) var mounted = false
+    @Published private(set) var live = false
+    @Published private(set) var mounting = false
     @Published private(set) var available = true
+    @Published private(set) var userUnmounted = false
+    @Published private(set) var lastError: String?
     @Published private(set) var volumes: [String] = []
     /// A few leading entries of the first mounted volume, for the tile's gallery preview.
     @Published private(set) var previewEntries: [BrowserEntry] = []
+    @Published private(set) var loadingPreview = false
     /// Set when a volume is listed as mounted but cannot actually be read — e.g. a macFUSE volume
     /// whose file system extension is not enabled, which shows in Finder yet returns ENXIO.
     @Published private(set) var readError: String?
@@ -5262,10 +6032,29 @@ final class PhoneStorageStore: ObservableObject {
         refreshing = true
         defer { refreshing = false }
         let reply = await daemon.request("files_status")
-        guard reply["mounted"] as? Bool != nil else { return }
-        mounted = reply["mounted"] as? Bool ?? false
-        available = reply["available"] as? Bool ?? true
-        volumes = (reply["volumes"] as? [String]) ?? []
+        guard reply["mounted"] as? Bool != nil else {
+            if daemon.status?.connected != true {
+                mounted = false
+                live = false
+                mounting = false
+                volumes = []
+                readError = nil
+            }
+            return
+        }
+        applyStatus(reply)
+        await refreshPreview()
+    }
+
+    /// Ask the daemon to start mounting if the phone is connected and the user didn't unmount.
+    func mountIfNeeded() async {
+        guard daemon.status?.connected == true, !mounted, !userUnmounted, available, !busy else { return }
+        busy = true
+        defer { busy = false }
+        let reply = await daemon.request("files_mount")
+        if reply["mounted"] as? Bool != nil {
+            applyStatus(reply)
+        }
         await refreshPreview()
     }
 
@@ -5277,11 +6066,27 @@ final class PhoneStorageStore: ObservableObject {
         let reply = await daemon.request(mounted ? "files_unmount" : "files_mount")
         if let text = reply["message"] as? String, !text.isEmpty { message = text }
         if reply["mounted"] as? Bool != nil {
-            mounted = reply["mounted"] as? Bool ?? mounted
-            available = reply["available"] as? Bool ?? available
-            volumes = (reply["volumes"] as? [String]) ?? volumes
+            applyStatus(reply)
         }
         await refresh()
+    }
+
+    private func applyStatus(_ reply: [String: Any]) {
+        mounted = reply["mounted"] as? Bool ?? false
+        live = reply["live"] as? Bool ?? false
+        mounting = reply["mounting"] as? Bool ?? (mounted && !live)
+        available = reply["available"] as? Bool ?? true
+        userUnmounted = reply["userUnmounted"] as? Bool ?? false
+        volumes = (reply["volumes"] as? [String]) ?? []
+        if let err = reply["lastError"] as? String, !err.isEmpty {
+            lastError = err
+        } else {
+            lastError = nil
+        }
+        if !mounted {
+            previewedVolume = ""
+            readError = nil
+        }
     }
 
     /// Load a few entries of the first volume for the tile mosaic, once per volume. While a volume
@@ -5294,14 +6099,27 @@ final class PhoneStorageStore: ObservableObject {
             // next successful read replaces it.
             previewedVolume = ""
             readError = nil
+            loadingPreview = false
+            return
+        }
+        if !live && previewEntries.isEmpty {
+            // Wait until the daemon's probe confirms the volume is readable so we don't flash
+            // a premature ENXIO while macFUSE's FSKit extension is still starting up.
+            loadingPreview = true
             return
         }
         guard root != previewedVolume, !previewLoading else { return }
         previewLoading = true
-        defer { previewLoading = false }
+        loadingPreview = true
+        defer {
+            previewLoading = false
+            loadingPreview = false
+        }
         let result = await Task.detached(priority: .utility) { readBrowserEntries(at: root) }.value
         if let error = result.error {
-            readError = Self.unreadableHint(for: error, path: root)
+            if live {
+                readError = Self.unreadableHint(for: error, path: root)
+            }
             return
         }
         previewedVolume = root
@@ -5365,21 +6183,31 @@ private enum BrowserThumbnails {
 private struct BrowserCell: View {
     let entry: BrowserEntry
     fileprivate var _image: State<NSImage?> = State(initialValue: nil)
+    fileprivate var _thumbLoaded: State<Bool> = State(initialValue: false)
 
     var body: some View {
         VStack(spacing: 6) {
             ZStack {
-                Color.secondary.opacity(0.10)
                 if entry.isDir {
+                    Color.secondary.opacity(0.10)
                     Image(systemName: "folder.fill")
                         .font(.system(size: 40))
                         .foregroundStyle(Color.accentColor)
                 } else if let image = _image.wrappedValue {
+                    Color.secondary.opacity(0.10)
                     Image(nsImage: image)
                         .resizable()
                         .aspectRatio(contentMode: .fit)
                         .padding(4)
+                } else if !_thumbLoaded.wrappedValue {
+                    ShimmerBlock(cornerRadius: 10)
+                        .overlay {
+                            Image(systemName: "doc")
+                                .font(.system(size: 26))
+                                .foregroundStyle(.secondary.opacity(0.4))
+                        }
                 } else {
+                    Color.secondary.opacity(0.10)
                     Image(systemName: "doc")
                         .font(.system(size: 32))
                         .foregroundStyle(.secondary.opacity(0.7))
@@ -5402,7 +6230,9 @@ private struct BrowserCell: View {
         .help(entry.name)
         .task(id: entry.url) {
             guard !entry.isDir else { return }
+            _thumbLoaded.wrappedValue = false
             _image.wrappedValue = await BrowserThumbnails.thumbnail(for: entry.url, size: 160)
+            _thumbLoaded.wrappedValue = true
         }
     }
 }
@@ -5412,19 +6242,29 @@ private struct BrowserCell: View {
 private struct PhoneFileMosaicCell: View {
     let entry: BrowserEntry
     fileprivate var _image: State<NSImage?> = State(initialValue: nil)
+    fileprivate var _thumbLoaded: State<Bool> = State(initialValue: false)
 
     var body: some View {
         ZStack {
-            Color.primary.opacity(0.06)
             if entry.isDir {
+                Color.primary.opacity(0.06)
                 Image(systemName: "folder.fill")
                     .font(.system(size: 22))
                     .foregroundStyle(HomeTile.files.tint.opacity(0.9))
             } else if let image = _image.wrappedValue {
+                Color.primary.opacity(0.06)
                 Image(nsImage: image)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
+            } else if !_thumbLoaded.wrappedValue {
+                ShimmerBlock(cornerRadius: 10)
+                    .overlay {
+                        Image(systemName: "doc")
+                            .font(.system(size: 16))
+                            .foregroundStyle(.secondary.opacity(0.4))
+                    }
             } else {
+                Color.primary.opacity(0.06)
                 Image(systemName: "doc")
                     .font(.system(size: 18))
                     .foregroundStyle(.secondary.opacity(0.7))
@@ -5434,7 +6274,9 @@ private struct PhoneFileMosaicCell: View {
         .help(entry.name)
         .task(id: entry.url) {
             guard !entry.isDir else { return }
+            _thumbLoaded.wrappedValue = false
             _image.wrappedValue = await BrowserThumbnails.thumbnail(for: entry.url, size: 120)
+            _thumbLoaded.wrappedValue = true
         }
     }
 }
@@ -5444,7 +6286,7 @@ private struct QuickLookFileView: NSViewRepresentable {
     let url: URL
 
     func makeNSView(context: Context) -> QLPreviewView {
-        let view = QLPreviewView(frame: .zero, style: .normal) ?? QLPreviewView(frame: .zero)!
+        let view = QLPreviewView(frame: .zero, style: .normal) ?? QLPreviewView()
         view.autostarts = true
         view.previewItem = url as NSURL
         return view
@@ -5592,7 +6434,9 @@ private struct PhoneFilesBrowser: View {
     @ViewBuilder
     private var content: some View {
         ZStack {
-            if !_error.wrappedValue.isEmpty {
+            if _loading.wrappedValue && _entries.wrappedValue.isEmpty {
+                ShimmerFilesGrid()
+            } else if !_error.wrappedValue.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "exclamationmark.triangle")
                         .font(.system(size: 30))
@@ -5604,7 +6448,7 @@ private struct PhoneFilesBrowser: View {
                     Button("Try again") { Task { await load() } }
                 }
                 .padding(30)
-            } else if _entries.wrappedValue.isEmpty && !_loading.wrappedValue {
+            } else if _entries.wrappedValue.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "folder")
                         .font(.system(size: 34))
@@ -5636,7 +6480,6 @@ private struct PhoneFilesBrowser: View {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 132, maximum: 184), spacing: 12)], spacing: 12) {
                 ForEach(_entries.wrappedValue) { entry in
                     BrowserCell(entry: entry)
-                        .onTapGesture(count: 2) { open(entry) }
                         .onTapGesture { open(entry) }
                         .onDrag { NSItemProvider(contentsOf: entry.url) ?? NSItemProvider() }
                         .contextMenu {
@@ -5766,14 +6609,25 @@ private struct PhoneFilesPane: View {
                 } else if !storage.available {
                     notice("The smartconnect-files helper was not found — reinstall the app to mount the phone's storage.",
                            systemImage: "exclamationmark.triangle")
-                } else if !storage.mounted {
+                } else if storage.userUnmounted {
                     notice("The phone's storage is not mounted. Mount it to browse it here and in the Finder sidebar.",
                            systemImage: "externaldrive")
                 } else if let error = storage.readError {
                     notice(error, systemImage: "exclamationmark.triangle")
-                } else if storage.volumes.isEmpty {
-                    notice("The volumes are still appearing — the mount may be starting.",
-                           systemImage: "hourglass")
+                } else if let error = storage.lastError, !storage.mounting, !storage.live {
+                    notice("Could not mount phone storage: \(error)", systemImage: "exclamationmark.triangle")
+                } else if !storage.mounted || storage.volumes.isEmpty || !storage.live {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Mounting phone storage in Finder sidebar…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 14)
+                        ShimmerFilesGrid()
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 } else if let volume = currentVolume {
                     VStack(spacing: 8) {
                         if storage.volumes.count > 1 { volumePicker }
@@ -5784,20 +6638,27 @@ private struct PhoneFilesPane: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
-        .task { await storage.refresh() }
+        .task {
+            await storage.refresh()
+            await storage.mountIfNeeded()
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                await storage.refresh()
+            }
+        }
     }
 
     private var header: some View {
         HStack(spacing: 12) {
-            Image(systemName: storage.mounted ? "externaldrive.fill.badge.checkmark" : "externaldrive")
+            Image(systemName: storage.live ? "externaldrive.fill.badge.checkmark" : "externaldrive")
                 .font(.system(size: 22))
-                .foregroundStyle(storage.mounted ? Color.green : Color.secondary)
+                .foregroundStyle(storage.live ? Color.green : Color.secondary)
             VStack(alignment: .leading, spacing: 2) {
                 Text("Phone storage").font(.headline)
                 Text(statusText).font(.caption).foregroundStyle(.secondary)
             }
             Spacer(minLength: 8)
-            if storage.busy {
+            if storage.busy || storage.mounting {
                 ProgressView().controlSize(.small)
             }
             Button { Task { await storage.refresh() } } label: { Image(systemName: "arrow.clockwise") }
@@ -5814,8 +6675,10 @@ private struct PhoneFilesPane: View {
 
     private var statusText: String {
         if !connected { return "Connect your phone to mount its storage" }
-        if !storage.mounted { return "Mounted in the Finder sidebar when on" }
-        return storage.volumes.isEmpty ? "Mounting…" : "In the Finder sidebar"
+        if storage.userUnmounted { return "Mounted in the Finder sidebar when on" }
+        if !storage.mounted { return "Starting auto-mount…" }
+        if !storage.live || storage.volumes.isEmpty { return "Mounting…" }
+        return "In the Finder sidebar"
     }
 
     private var volumePicker: some View {
@@ -7615,11 +8478,14 @@ struct GalleryView: View {
 
     @ViewBuilder
     private var galleryLoading: some View {
-        VStack(spacing: 10) {
-            ProgressView()
-            Text("Loading gallery from phone…").font(.callout).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Loading gallery from phone…").font(.caption).foregroundStyle(.secondary)
+            }
+            ShimmerGalleryGrid()
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
     @ViewBuilder
@@ -7843,7 +8709,7 @@ private struct GalleryCell: View {
                                 .foregroundStyle(.secondary.opacity(0.7))
                                 .frame(width: geo.size.width, height: geo.size.height)
                         } else {
-                            ProgressView().controlSize(.small)
+                            ShimmerBlock(cornerRadius: 10)
                                 .frame(width: geo.size.width, height: geo.size.height)
                         }
 
@@ -8152,10 +9018,10 @@ final class UpdateChecker: ObservableObject {
 
     /// `releases/latest` never returns drafts or pre-releases, so a noisy pre-release is not
     /// announced as an update.
-    private static let api = "https://api.github.com/repos/jitunayak/smart-connect-mac/releases/latest"
+    private static let api = "https://api.github.com/repos/mhat89/smartconnect-mac/releases/latest"
     /// What the browser opens when there is no release to point at (or the tag's own page when
     /// GitHub gives us one, which is what `Release.url` carries).
-    static let releasePage = "https://github.com/jitunayak/smart-connect-mac/releases/latest"
+    static let releasePage = "https://github.com/mhat89/smartconnect-mac/releases/latest"
     private static let updateDirName = "smartconnect-update"
 
     /// The disk image the release ships to install from: releases carry one image per

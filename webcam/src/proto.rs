@@ -165,6 +165,28 @@ pub fn error_text(code: i64) -> &'static str {
     }
 }
 
+/// Structured camera state extracted from a phone `cmd 5` status payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CameraStateInfo {
+    pub camera_id: i64,
+    pub torch_on: bool,
+    pub zoom: i64,
+    pub zoom_max: i64,
+}
+
+pub fn parse_camera_state(v: &Value) -> Option<CameraStateInfo> {
+    if v.get("cmd").and_then(int) != Some(CMD_CAMERA_STATUS) {
+        return None;
+    }
+    let d = v.get("data").map(normalize)?;
+    Some(CameraStateInfo {
+        camera_id: d.get("cameraId").and_then(int).unwrap_or(0),
+        torch_on: d.pointer("/flash/state").and_then(int).unwrap_or(0) == 1,
+        zoom: d.pointer("/zoom/state").and_then(int).unwrap_or(0),
+        zoom_max: d.pointer("/zoom/max").and_then(int).unwrap_or(8),
+    })
+}
+
 /// One-line summary of a camera status (cmd 5) for the log.
 pub fn describe_camera_state(v: &Value) -> String {
     let d = &v["data"];
@@ -288,6 +310,15 @@ impl Quality {
             "high" => Some(Self::High),
             "max" => Some(Self::Max),
             _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Max => "max",
         }
     }
 

@@ -11,3 +11,4 @@ Design log for this repository: one line per note. See [CLAUDE.md](../CLAUDE.md)
 - [macos-arch-builds.md](macos-arch-builds.md) — separate Apple Silicon and Intel macOS builds, per-architecture DMGs, and the updater selecting the matching release asset.
 - [notifications-glass.md](notifications-glass.md) — macOS Notifications pane redesigned as roomy Liquid Glass cards with 42 pt source icons, readable title/body hierarchy, glass action pills and roomier Home/menu previews.
 - [call-card-shadow.md](call-card-shadow.md) — floating call card uses the native panel shadow, Liquid Glass on macOS 26+, and a clear border with no green/secondary outline.
+- [webcam-preview.md](webcam-preview.md) — in-app live preview for the phone camera on macOS: decoded H.264 frames are re-encoded as JPEG and broadcast over `webcam-preview.sock`, which `WebcamLiveCanvas` displays. Adds `PreviewServer`, `LiveState`, `parse_camera_state`, `--preview` flag, and `webcam-state.json`.

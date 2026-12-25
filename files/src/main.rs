@@ -1,11 +1,6 @@
 //! `smartconnect-files` CLI: mount phone storage, list phone files, serve local folder to phone.
 
-mod cert;
-mod handshake;
-mod mount;
-mod nfs;
-mod platform;
-mod tls;
+use smartconnect_files::{cert, handshake, mount, nfs, platform};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -178,17 +173,26 @@ async fn main() -> Result<()> {
             // (built-in storage AND SD card), else the handshake path as a last resort.
             let exports: Vec<String> = match export {
                 Some(path) => vec![path],
-                None => match nfs::list_exports(identity.clone(), &phone_ip, mount_port, phone_fp.clone()).await {
-                    Ok(list) if !list.is_empty() => {
+                None => match tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    nfs::list_exports(identity.clone(), &phone_ip, mount_port, phone_fp.clone()),
+                )
+                .await
+                {
+                    Ok(Ok(list)) if !list.is_empty() => {
                         println!("Phone advertises {} export(s): {}", list.len(), list.join(", "));
                         list
                     }
-                    Ok(_) => {
+                    Ok(Ok(_)) => {
                         println!("Phone advertises no exports; using handshake path {handshake_path}");
                         vec![handshake_path]
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         println!("MOUNT EXPORT probe failed ({e:#}); using handshake path {handshake_path}");
+                        vec![handshake_path]
+                    }
+                    Err(_) => {
+                        println!("MOUNT EXPORT probe timed out; using handshake path {handshake_path}");
                         vec![handshake_path]
                     }
                 },
@@ -219,10 +223,30 @@ async fn main() -> Result<()> {
             let volumes: Vec<String> = mounts.iter().map(|(_, _, p)| p.display().to_string()).collect();
             let _ = std::fs::write(&manifest, serde_json::json!({ "volumes": volumes }).to_string());
 
-            // Handle Ctrl+C for clean unmount of every volume.
+            // Handle SIGINT and SIGTERM for clean unmount of every volume.
+            // The daemon sends SIGTERM on unmount/shutdown, so handling only SIGINT
+            // left stale FSKit mounts behind under /Volumes.
             let mountpoints: Vec<PathBuf> = mounts.iter().map(|(_, _, p)| p.clone()).collect();
             tokio::spawn(async move {
-                signal::ctrl_c().await.ok();
+                #[cfg(unix)]
+                {
+                    use tokio::signal::unix::{SignalKind, signal as unix_signal};
+                    let mut sigterm = unix_signal(SignalKind::terminate()).ok();
+                    tokio::select! {
+                        _ = signal::ctrl_c() => {}
+                        _ = async {
+                            if let Some(ref mut s) = sigterm {
+                                s.recv().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {}
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = signal::ctrl_c().await;
+                }
                 println!("\nUnmounting...");
                 for mountpoint in &mountpoints {
                     let _ = unmount(mountpoint).await;
@@ -302,7 +326,7 @@ async fn main() -> Result<()> {
             sharedir,
             label,
             port,
-            ip,
+            ip: _,
         } => {
             let sharedir = expand_tilde(&sharedir);
             if !sharedir.exists() {
@@ -361,9 +385,12 @@ fn suffix_for(export: &str) -> String {
     }
 }
 
-/// Make a string safe to use as a `/Volumes/<name>` directory name.
+/// Make a string safe to use as a `/Volumes/<name>` directory name and macFUSE option value.
 fn sanitize_volume(name: &str) -> String {
-    let cleaned: String = name.chars().map(|c| if c == '/' || c == ':' || c == '\0' { '-' } else { c }).collect();
+    let cleaned: String = name
+        .chars()
+        .map(|c| if matches!(c, '/' | ':' | '\0' | ',') { '-' } else { c })
+        .collect();
     let cleaned = cleaned.trim().to_string();
     if cleaned.is_empty() { "Phone".to_string() } else { cleaned }
 }

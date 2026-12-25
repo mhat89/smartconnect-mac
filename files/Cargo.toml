@@ -17,13 +17,11 @@ path = "src/main.rs"
 anyhow = "1.0.104"
 base64 = "0.23.1"
 clap = { version = "4.6.7", features = ["derive"] }
-futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 hex = "0.4.3"
 libc = "0.2"
 nfs3_client = { version = "0.9.1", features = ["tokio"] }
 nfs3_types = "0.5.3"
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem"] }
-rand = "0.8"
 ring = "0.17.14"
 rustls = { version = "0.23", features = ["ring", "std", "custom-provider"] }
 rustls-pemfile = "1.0.4"
@@ -36,7 +34,6 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 x509-parser = { version = "0.18", features = ["default"] }
 dirs = "5.0"
-async-trait = "0.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # libfuse2 feature: fuser mounts via macFUSE (/dev/macfuse), which works on macOS 14.
