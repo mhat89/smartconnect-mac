@@ -2718,6 +2718,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.setActivationPolicy(.accessory)
         }
         DaemonClient.shared.start()
+        CrossControlController.shared.start()
         NotificationBridge.shared.start()
         ReceivedFilesBridge.shared.start()
         StreamHost.shared.start()
@@ -3697,6 +3698,553 @@ final class WebcamController: ObservableObject {
         }
         do { try p.run() } catch { message = "Can't run smartconnect-webcam: \(error.localizedDescription)" }
     }
+}
+
+// MARK: - Cross Control (in-app, edge-triggered pointer/keyboard sharing)
+//
+// Runs in this process (not the `smartconnect-mac-helper` binary): the Accessibility
+// trust a CGEventTap needs is keyed to the signed identity that makes the tap, and a
+// grant for SmartConnect.app does not cover the separately-signed helper binary —
+// the helper-spawned version died instantly with "permission required" even after the
+// user granted SmartConnect. Hosting the tap here makes the app's own grant apply.
+//
+// Session/input logic mirrors the Linux client's backend-independent core
+// (svc 26 session, svc 16 absolute input, overshoot exit, release-before-leave);
+// see docs/protocol/cross-control.md and .notes/cross-control-macos.md.
+
+/// macOS virtual keycode (USB HID usage) → (set-1 scancode, svc 16 flags).
+private let ccAppKeyMap: [UInt16: (Int64, Int64)] = [
+    0: (0x1E, 0), 11: (0x30, 0), 8: (0x2E, 0), 2: (0x20, 0), 14: (0x12, 0), 3: (0x21, 0),
+    5: (0x22, 0), 4: (0x23, 0), 38: (0x24, 0), 40: (0x25, 0), 37: (0x26, 0), 46: (0x32, 0),
+    45: (0x31, 0), 31: (0x18, 0), 35: (0x19, 0), 12: (0x10, 0), 15: (0x13, 0), 1: (0x1F, 0),
+    17: (0x14, 0), 32: (0x16, 0), 34: (0x17, 0), 9: (0x2F, 0), 13: (0x11, 0), 7: (0x2D, 0),
+    16: (0x15, 0), 6: (0x2C, 0),
+    18: (0x02, 0), 19: (0x03, 0), 20: (0x04, 0), 21: (0x05, 0), 23: (0x06, 0), 22: (0x07, 0),
+    26: (0x08, 0), 28: (0x09, 0), 25: (0x0A, 0), 29: (0x0B, 0), 27: (0x0C, 0), 24: (0x0D, 0),
+    33: (0x1A, 0), 30: (0x1B, 0), 41: (0x27, 0), 39: (0x28, 0), 50: (0x29, 0), 43: (0x33, 0),
+    47: (0x34, 0), 44: (0x35, 0), 42: (0x2B, 0),
+    51: (0x0E, 0), 53: (0x01, 0), 36: (0x1C, 0), 48: (0x0F, 0), 49: (0x39, 0), 57: (0x3A, 0),
+    59: (0x1D, 0), 62: (0x1D, 0x100), 58: (0x38, 0), 61: (0x38, 0x100),
+    56: (0x2A, 0), 60: (0x36, 0), 55: (0x5B, 0x100), 54: (0x5C, 0x100),
+    122: (0x3B, 0), 120: (0x3C, 0), 99: (0x3D, 0), 118: (0x3E, 0), 96: (0x3F, 0), 97: (0x40, 0),
+    98: (0x41, 0), 100: (0x42, 0), 101: (0x43, 0), 109: (0x44, 0), 103: (0x57, 0), 111: (0x58, 0),
+    123: (0x4B, 0x100), 124: (0x4D, 0x100), 125: (0x50, 0x100), 126: (0x48, 0x100),
+    115: (0x47, 0x100), 119: (0x4F, 0x100), 116: (0x49, 0x100), 121: (0x51, 0x100),
+    117: (0x53, 0x100),
+    76: (0x1C, 0x100), 75: (0x35, 0x100), 67: (0x37, 0), 78: (0x4A, 0), 69: (0x4E, 0),
+    72: (24, 0x1000), 74: (25, 0x1000), 71: (164, 0x1000),
+]
+
+private enum CCAppSession {
+    case idle
+    case requesting(Date)
+    case connected
+}
+
+final class CrossControlController: ObservableObject {
+    static let shared = CrossControlController()
+
+    /// The user's toggle (Phone page switch, or the phone's tile tap turning it on).
+    @Published private(set) var enabled = false
+    /// One-line state for the Phone page ("Waiting for the phone…", "On the phone", …).
+    @Published private(set) var statusText = ""
+    @Published private(set) var accessibilityTrusted = false
+
+    private var started = false
+    private var session: CCAppSession = .idle
+    private var cid: Int64 = Int64(getpid() % 1000) * 100
+    private var phoneW = 1080.0
+    private var phoneH = 2400.0
+    private var pendingEnter = false
+    private var edgePos = 0.5
+    private var captured = false
+    private var vx = 0.0
+    private var vy = 0.0
+    private var overshoot = 0.0
+    private var moveDirty = false
+    private var lastMove = Date()
+    private var heldKeys = Set<Int64>()
+    private var heldMacCodes = Set<UInt16>()
+    private var heldButtons = Set<Int64>()
+    private var scrollAcc = 0.0
+    private var cooldownUntil = Date()
+    private var cursorHidden = false
+    private var anchor = CGPoint.zero
+    private var entryPoint = CGPoint.zero
+
+    let edge = "right" // the phone sits past the main screen's right edge
+    let gain = 1.6
+    let exitPx = 12.0
+
+    var tap: CFMachPort?
+    var tickSource: DispatchSourceTimer?
+    private var watchFd: Int32 = -1
+    private var cmdFd: Int32 = -1
+    private let writeLock = NSLock()
+
+    private var screenW: Double { Double(CGDisplayBounds(CGMainDisplayID()).width) }
+    private var screenH: Double { Double(CGDisplayBounds(CGMainDisplayID()).height) }
+
+    private init() {}
+
+    // MARK: lifecycle
+
+    func start() {
+        guard !started else { return }
+        started = true
+        refreshTrust(prompt: false)
+        connectWatch()
+        let tick = DispatchSource.makeTimerSource(queue: .main)
+        tick.schedule(deadline: .now() + 0.05, repeating: 0.05)
+        tick.setEventHandler { [weak self] in self?.tick() }
+        tick.resume()
+        tickSource = tick
+    }
+
+    func setEnabled(_ on: Bool) {
+        if on {
+            guard refreshTrust(prompt: true) else {
+                enabled = false
+                statusText = "Accessibility permission needed — grant it in Settings, then turn Cross Control on again."
+                return
+            }
+            enabled = true
+            ensureTap()
+            if case .idle = session {
+                requestControl()
+                statusText = "Asking the phone…"
+            } else {
+                statusText = statusText.isEmpty ? "Ready — push the pointer into the right screen edge." : statusText
+            }
+        } else {
+            enabled = false
+            stopSession()
+            statusText = ""
+        }
+    }
+
+    func refreshTrust(prompt: Bool) -> Bool {
+        let trusted = AXIsProcessTrustedWithOptions(
+            prompt ? [kAXTrustedCheckOptionPrompt.takeRetainedValue() as String: true] as CFDictionary : nil)
+        DispatchQueue.main.async { self.accessibilityTrusted = trusted }
+        return trusted
+    }
+
+    func openAccessibilitySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+        _ = refreshTrust(prompt: true)
+    }
+
+    private func stopSession() {
+        if captured { leave(reason: "toggle off") }
+        pendingEnter = false
+        if case .idle = session {} else {
+            sendSvc(26, ["ver": "1", "cmd": 5, "cid": cid])
+            sendSvc(25, ["ver": "1", "cmd": 1, "cap": ["26": 1]])
+            session = .idle
+        }
+    }
+
+    // MARK: daemon socket (watch + send, like the webcam helper)
+
+    private func connectWatch() {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            while true {
+                if let fd = UnixSocket.connect(path: Paths.controlSocket, timeout: 0) {
+                    self.watchFd = fd
+                    _ = UnixSocket.writeLine("{\"cmd\":\"watch\",\"services\":[26,16,25]}", to: fd)
+                    if self.cmdFd < 0 {
+                        self.cmdFd = UnixSocket.connect(path: Paths.controlSocket) ?? -1
+                        if self.cmdFd >= 0 { self.drainCmdReplies(fd: self.cmdFd) }
+                    }
+                    NSLog("SmartConnect: cross control: watching svc 26")
+                    while let line = UnixSocket.readLine(from: fd) {
+                        guard let data = line.data(using: .utf8),
+                              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+                        DispatchQueue.main.async { self.onDaemonLine(obj) }
+                    }
+                    close(fd)
+                    self.watchFd = -1
+                    DispatchQueue.main.async {
+                        if case .connected = self.session { self.statusText = "Daemon disconnected." }
+                        self.session = .idle
+                        self.pendingEnter = false
+                        if self.captured { self.leave(reason: "daemon gone") }
+                    }
+                }
+                Thread.sleep(forTimeInterval: 1.5)
+            }
+        }
+    }
+
+    private func drainCmdReplies(fd: Int32) {
+        Thread.detachNewThread {
+            while let line = UnixSocket.readLine(from: fd) {
+                if line.contains("\"ok\":false") {
+                    NSLog("SmartConnect: cross control: daemon: %@", line as NSString)
+                }
+            }
+        }
+    }
+
+    private func sendSvc(_ service: Int, _ data: [String: Any]) {
+        guard let payload = try? JSONSerialization.data(withJSONObject: ["cmd": "send", "service": service, "data": data]),
+              let line = String(data: payload, encoding: .utf8) else { return }
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        guard cmdFd >= 0 else { return }
+        _ = UnixSocket.writeLine(line, to: cmdFd)
+    }
+
+    private func inputSvc16(cmd: Int, data: [String: Any]) {
+        sendSvc(16, ["cmd": cmd, "data": data, "messageId": 0, "instanceId": 0])
+    }
+
+    // MARK: svc 26 session
+
+    private func requestControl() {
+        cid += 1
+        session = .requesting(Date())
+        NSLog("SmartConnect: cross control: svc26 -> cmd 1 cid %lld", cid)
+        sendSvc(26, ["ver": "1", "cmd": 1, "cid": cid, "code": 0, "trigger": 1, "controller": true])
+    }
+
+    private func onDaemonLine(_ msg: [String: Any]) {
+        guard (msg["service"] as? NSNumber)?.intValue == 26 else { return }
+        var data = msg["data"] as? [String: Any] ?? [:]
+        if let s = msg["data"] as? String, let d = s.data(using: .utf8),
+           let parsed = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+            data = parsed
+        }
+        let cmd = (data["cmd"] as? NSNumber)?.intValue ?? -1
+        func int(_ k: String) -> Int { (data[k] as? NSNumber)?.intValue ?? 0 }
+        switch cmd {
+        case 0:
+            // The phone's tile tap: turn on (like the Windows app toggle) and answer.
+            if enabled {
+                if case .idle = session { requestControl() }
+            } else {
+                setEnabled(true)
+            }
+        case 2:
+            if int("code") == 1 {
+                phoneW = Double(max(1, int("width")))
+                phoneH = Double(max(1, int("height")))
+                session = .connected
+                statusText = "On the phone — push back past the left edge or press Ctrl+Alt+Esc to return."
+                NSLog("SmartConnect: cross control: accepted %dx%d", int("width"), int("height"))
+                sendSvc(25, ["ver": "1", "cmd": 1, "cap": ["26": 9]])
+                if pendingEnter {
+                    pendingEnter = false
+                    enter()
+                }
+            } else {
+                NSLog("SmartConnect: cross control: DENIED by phone (code %d)", int("code"))
+                session = .idle
+                pendingEnter = false
+                enabled = false
+                cooldownUntil = Date().addingTimeInterval(3)
+                statusText = "The phone declined (code \(int("code"))). Allow Cross Control on the phone, then try again."
+            }
+        case 5:
+            sendSvc(26, ["ver": "1", "cmd": 6, "cid": int("cid")])
+            session = .idle
+            pendingEnter = false
+            if captured { leave(reason: "phone disconnect") }
+            enabled = false
+            statusText = "Ended by the phone."
+        case 6:
+            session = .idle
+            pendingEnter = false
+            if captured { leave(reason: "disconnect ack") }
+            enabled = false
+            statusText = ""
+        case 7:
+            let w = Double(max(1, int("width")))
+            let h = Double(max(1, int("height")))
+            vx = vx / phoneW * w
+            vy = vy / phoneH * h
+            phoneW = w
+            phoneH = h
+        default:
+            break
+        }
+    }
+
+    // MARK: capture state
+
+    private func clampCursor() {
+        vx = min(max(0, vx), max(0, phoneW - 1))
+        vy = min(max(0, vy), max(0, phoneH - 1))
+    }
+
+    private func enter() {
+        guard !captured else { return }
+        switch edge {
+        case "left": vx = phoneW - 1; vy = edgePos * phoneH
+        case "bottom": vx = edgePos * phoneW; vy = 0
+        case "top": vx = edgePos * phoneW; vy = phoneH - 1
+        default: vx = 0; vy = edgePos * phoneH // right
+        }
+        clampCursor()
+        overshoot = 0
+        captured = true
+        switch edge {
+        case "left": anchor = CGPoint(x: 2, y: entryPoint.y)
+        case "bottom": anchor = CGPoint(x: entryPoint.x, y: max(0, screenH - 3))
+        case "top": anchor = CGPoint(x: entryPoint.x, y: 2)
+        default: anchor = CGPoint(x: max(0, screenW - 3), y: entryPoint.y)
+        }
+        if !cursorHidden {
+            CGDisplayHideCursor(CGMainDisplayID())
+            cursorHidden = true
+        }
+        CGWarpMouseCursorPosition(anchor)
+        statusText = "On the phone — push back past the left edge or press Ctrl+Alt+Esc to return."
+        NSLog("SmartConnect: cross control: -> phone at (%lld,%lld)", Int64(vx), Int64(vy))
+        sendSvc(26, ["ver": "1", "cmd": 4, "show": true])
+        moveDirty = true
+        flushMove(force: true)
+    }
+
+    @discardableResult
+    private func leave(reason: String) -> Bool {
+        guard captured else { return false }
+        captured = false
+        flushMove(force: true)
+        releaseAll()
+        sendSvc(26, ["ver": "1", "cmd": 4, "show": false])
+        if cursorHidden {
+            CGDisplayShowCursor(CGMainDisplayID())
+            cursorHidden = false
+        }
+        let frac = vy / max(1, phoneH)
+        let point: CGPoint
+        switch edge {
+        case "left": point = CGPoint(x: 2, y: min(max(0, frac * screenH), screenH - 1))
+        case "bottom": point = CGPoint(x: min(max(0, vx / max(1, phoneW) * screenW), screenW - 1), y: max(0, screenH - 3))
+        case "top": point = CGPoint(x: min(max(0, vx / max(1, phoneW) * screenW), screenW - 1), y: 2)
+        default: point = CGPoint(x: max(0, screenW - 3), y: min(max(0, frac * screenH), screenH - 1))
+        }
+        CGWarpMouseCursorPosition(point)
+        cooldownUntil = Date().addingTimeInterval(0.35)
+        statusText = "Ready — push the pointer into the right screen edge."
+        NSLog("SmartConnect: cross control: <- PC (%@)", reason as NSString)
+        return true
+    }
+
+    private func releaseAll() {
+        let x = Int64(vx), y = Int64(vy)
+        for encoded in heldKeys {
+            inputSvc16(cmd: 3, data: ["displayId": 0, "flags": encoded % 10000, "key": encoded / 10000, "down": false, "metaState": 0])
+        }
+        heldKeys.removeAll()
+        heldMacCodes.removeAll()
+        for b in heldButtons {
+            inputSvc16(cmd: 5, data: ["displayId": 0, "key": b, "x": x, "y": y, "down": false])
+        }
+        heldButtons.removeAll()
+    }
+
+    private func onRelative(dx: Double, dy: Double) -> Bool {
+        guard captured, dx != 0 || dy != 0 else { return false }
+        let nx = vx + dx * gain, ny = vy + dy * gain
+        let back: Double
+        switch edge {
+        case "left": back = nx - (phoneW - 1)
+        case "bottom": back = -ny
+        case "top": back = ny - (phoneH - 1)
+        default: back = -nx // right
+        }
+        if back > 0 { overshoot += back } else { overshoot = 0 }
+        vx = nx
+        vy = ny
+        clampCursor()
+        moveDirty = true
+        return overshoot > exitPx && heldButtons.isEmpty
+    }
+
+    private func flushMove(force: Bool) {
+        guard moveDirty, force || Date().timeIntervalSince(lastMove) >= 0.008 else { return }
+        moveDirty = false
+        lastMove = Date()
+        inputSvc16(cmd: 4, data: ["displayId": 0, "x": Int64(vx), "y": Int64(vy)])
+    }
+
+    private func onButton(svcKey: Int64, pressed: Bool) {
+        guard captured else { return }
+        flushMove(force: true)
+        if pressed { heldButtons.insert(svcKey) } else { heldButtons.remove(svcKey) }
+        inputSvc16(cmd: 5, data: ["displayId": 0, "key": svcKey, "x": Int64(vx), "y": Int64(vy), "down": pressed])
+    }
+
+    private func onScroll(notches: Double) {
+        guard captured else { return }
+        scrollAcc += notches
+        let n = scrollAcc.rounded(.towardZero)
+        scrollAcc -= n
+        if n == 0 { return }
+        for _ in 0..<Int(abs(n)) {
+            inputSvc16(cmd: 5, data: ["displayId": 0, "key": 4, "x": Int64(vx), "y": Int64(vy), "down": n > 0])
+        }
+    }
+
+    private func onKey(macCode: UInt16, pressed: Bool) -> Bool {
+        guard captured else { return false }
+        if pressed { heldMacCodes.insert(macCode) } else { heldMacCodes.remove(macCode) }
+        let h = heldMacCodes
+        if pressed && macCode == 53 && (h.contains(59) || h.contains(62)) && (h.contains(58) || h.contains(61)) {
+            return true
+        }
+        guard let (key, flags) = ccAppKeyMap[macCode] else { return false }
+        let encoded = key * 10000 + flags
+        if pressed {
+            heldKeys.insert(encoded)
+        } else if heldKeys.remove(encoded) == nil {
+            return false
+        }
+        inputSvc16(cmd: 3, data: ["displayId": 0, "flags": flags, "key": key, "down": pressed, "metaState": 0])
+        return false
+    }
+
+    private func tick() {
+        if case let .requesting(since) = session, Date().timeIntervalSince(since) > 4 {
+            NSLog("SmartConnect: cross control: no svc26 cmd 2 reply within 4 s")
+            session = .idle
+            pendingEnter = false
+            cooldownUntil = Date().addingTimeInterval(2)
+            if enabled { statusText = "The phone did not answer — is it connected and unlocked?" }
+        }
+        flushMove(force: false)
+    }
+
+    // MARK: edge hit + event tap
+
+    private func edgeHit(location: CGPoint, dx: Double, dy: Double) -> Bool {
+        guard !captured, Date() >= cooldownUntil else { return false }
+        let along: Double
+        switch edge {
+        case "left":
+            guard location.x <= 1, dx < 0 else { return false }
+            along = Double(location.y / max(1, screenH))
+        case "bottom":
+            guard location.y >= screenH - 2, dy > 0 else { return false }
+            along = Double(location.x / max(1, screenW))
+        case "top":
+            guard location.y <= 1, dy < 0 else { return false }
+            along = Double(location.x / max(1, screenW))
+        default: // right
+            guard location.x >= screenW - 2, dx > 0 else { return false }
+            along = Double(location.y / max(1, screenH))
+        }
+        edgePos = min(1, max(0, along))
+        entryPoint = location
+        switch session {
+        case .connected:
+            enter()
+        case .requesting:
+            pendingEnter = true
+        case .idle:
+            pendingEnter = true
+            requestControl()
+        }
+        return true
+    }
+
+    private func ensureTap() {
+        guard tap == nil else {
+            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
+            return
+        }
+        var mask: CGEventMask = 0
+        for t in [CGEventType.mouseMoved, .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
+                  .otherMouseDown, .otherMouseUp, .scrollWheel, .keyDown, .keyUp, .flagsChanged] {
+            mask |= CGEventMask(1) << CGEventMask(t.rawValue)
+        }
+        guard let newTap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
+                                             options: .defaultTap, eventsOfInterest: mask,
+                                             callback: ccAppTapCallback,
+                                             userInfo: Unmanaged.passUnretained(self).toOpaque()) else {
+            statusText = "Couldn't create the input tap (Accessibility permission?)."
+            return
+        }
+        tap = newTap
+        if let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, newTap, 0) {
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        }
+        CGEvent.tapEnable(tap: newTap, enable: true)
+    }
+
+    func handleTap(type: CGEventType, event: CGEvent) -> CGEvent? {
+        switch type {
+        case .tapDisabledByUserInput, .tapDisabledByTimeout:
+            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
+            return event
+        case .mouseMoved:
+            let dx = Double(event.getIntegerValueField(.mouseEventDeltaX))
+            let dy = Double(event.getIntegerValueField(.mouseEventDeltaY))
+            if captured {
+                if onRelative(dx: dx, dy: dy) {
+                    leave(reason: "edge")
+                } else {
+                    CGWarpMouseCursorPosition(anchor)
+                }
+                return nil
+            }
+            return (enabled && edgeHit(location: event.location, dx: dx, dy: dy)) ? nil : event
+        case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp:
+            guard captured else { return event }
+            let pressed = type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown
+            let button = event.getIntegerValueField(.mouseEventButtonNumber)
+            onButton(svcKey: button == 1 ? 2 : (button == 2 ? 3 : 1), pressed: pressed)
+            return nil
+        case .scrollWheel:
+            guard captured else { return event }
+            let continuous = event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
+            let notches: Double = continuous
+                ? -event.getDoubleValueField(CGEventField(rawValue: 97)!) / 3.0
+                : -Double(event.getIntegerValueField(.scrollWheelEventDeltaAxis1))
+            onScroll(notches: notches)
+            return nil
+        case .keyDown:
+            guard captured else { return event }
+            if onKey(macCode: UInt16(event.getIntegerValueField(.keyboardEventKeycode)), pressed: true) {
+                leave(reason: "Ctrl+Alt+Esc")
+            }
+            return nil
+        case .keyUp:
+            guard captured else { return event }
+            _ = onKey(macCode: UInt16(event.getIntegerValueField(.keyboardEventKeycode)), pressed: false)
+            return nil
+        case .flagsChanged:
+            guard captured else { return event }
+            let code = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+            let flags = event.flags
+            let active: Bool
+            switch code {
+            case 56, 60: active = flags.contains(.maskShift)
+            case 59, 62: active = flags.contains(.maskControl)
+            case 58, 61: active = flags.contains(.maskAlternate)
+            case 55, 54: active = flags.contains(.maskCommand)
+            default: active = false
+            }
+            if ccAppKeyMap[code] != nil {
+                _ = onKey(macCode: code, pressed: active)
+            }
+            return nil
+        default:
+            return event
+        }
+    }
+}
+
+private let ccAppTapCallback: CGEventTapCallBack = { _, type, event, refcon in
+    guard let refcon else { return Unmanaged.passUnretained(event) }
+    let ctl = Unmanaged<CrossControlController>.fromOpaque(refcon).takeUnretainedValue()
+    return ctl.handleTap(type: type, event: event).map { Unmanaged.passUnretained($0) }
 }
 
 /// Manages a standalone resizable pop-out window showing the live phone webcam feed.
@@ -6808,6 +7356,8 @@ struct PhoneView: View {
     private var daemon: DaemonClient { _daemon.wrappedValue }
     fileprivate var _host: ObservedObject<StreamHost> = ObservedObject(wrappedValue: StreamHost.shared)
     private var host: StreamHost { _host.wrappedValue }
+    fileprivate var _cc: ObservedObject<CrossControlController> = ObservedObject(wrappedValue: CrossControlController.shared)
+    private var cc: CrossControlController { _cc.wrappedValue }
     fileprivate var _showPairing: State<Bool> = State(initialValue: false)
 
     var body: some View {
@@ -6883,6 +7433,17 @@ struct PhoneView: View {
                         Label("Mobile desktop", systemImage: "desktopcomputer")
                     }
                     .disabled(daemon.status?.connected != true)
+                    // Cross Control: same toggle the Windows app shows. Push the pointer
+                    // into the right screen edge to take over the phone, push back (or
+                    // Ctrl+Alt+Esc) to return. Needs Accessibility permission.
+                    Button {
+                        cc.setEnabled(!cc.enabled)
+                    } label: {
+                        Label(cc.enabled ? "Cross Control On" : "Cross Control",
+                              systemImage: cc.enabled ? "mouse.fill" : "mouse")
+                    }
+                    .disabled(daemon.status?.connected != true)
+                    .help("Control the phone with this Mac's mouse and keyboard: push the pointer into the right screen edge")
                     Spacer()
                     if daemon.online {
                         Label("Daemon running", systemImage: "checkmark.circle")
@@ -6895,6 +7456,22 @@ struct PhoneView: View {
 
                 if let message = daemon.lastMessage, !message.isEmpty {
                     Text(message).font(.callout).foregroundStyle(.secondary)
+                }
+
+                if !cc.statusText.isEmpty || !cc.accessibilityTrusted {
+                    HStack(spacing: 8) {
+                        if !cc.accessibilityTrusted {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                        }
+                        if !cc.statusText.isEmpty {
+                            Text(cc.statusText).font(.callout).foregroundStyle(.secondary)
+                        }
+                        if !cc.accessibilityTrusted {
+                            Button("Open Accessibility Settings") { cc.openAccessibilitySettings() }
+                                .buttonStyle(.link)
+                        }
+                    }
                 }
 
                 Divider()

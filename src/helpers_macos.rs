@@ -7,10 +7,11 @@
 //! corresponding tiles (services 1 and 15) are advertised by default — the Screen share flow is
 //! verified end-to-end on a device (video + input; the answer keeps the phone's offer untouched
 //! and mDNS ICE candidates are rewritten to their real LAN address, see
-//! docs/protocol/mirroring.md). Cross control (26) is answered by the native helper's
-//! `cross-control` subcommand (edge-triggered pointer/keyboard sharing over svc 16, see
-//! docs/protocol/cross-control.md); phone-as-display is not part of this port yet, so that
-//! tile stays hidden unless the user opts in with --extra-tiles or --all-tiles.
+//! docs/protocol/mirroring.md). Cross control (26) is answered by the menu-bar app itself
+//! (a CGEventTap in the app process under its own Accessibility grant, toggled from the
+//! Phone page; see docs/protocol/cross-control.md); phone-as-display is not part of this
+//! port yet, so that tile stays hidden unless the user opts in with --extra-tiles or
+//! --all-tiles.
 //!
 //! The one external helper supervised here is `smartconnect-webcam --answer`: started on svc 3
 //! cmd 0 `{isReply:0}` (Webcam tile tapped) when no webcam session holds its lock; the helper
@@ -36,9 +37,6 @@ use crate::server::Daemon;
 use crate::webcam;
 
 pub const WEBCAM: &str = "smartconnect-webcam";
-pub const MAC_HELPER: &str = "smartconnect-mac-helper";
-/// Phone service id for Cross Control (session channel; input rides service 16).
-const SERVICE_CROSS_CONTROL: i64 = 26;
 
 /// PIDs of the children we started, signalled on daemon shutdown.
 #[derive(Default)]
@@ -60,7 +58,9 @@ impl Helpers {
         }
         info!("helpers: macOS backend (webcam helper on demand; streams are hosted by the app)");
         tokio::spawn(self.clone().answer_webcam(daemon.clone()));
-        tokio::spawn(self.clone().answer_cross_control(daemon.clone()));
+        // Cross Control is answered by the app process itself (its CGEventTap runs
+        // under SmartConnect.app's identity, whose Accessibility grant applies);
+        // the daemon only forwards svc 26 via the control socket watch.
         // Keep the phone's storage mounted under /Volumes so Finder lists it in the sidebar: the
         // supervisor mounts once a session is verified and takes the volumes away when it drops.
         tokio::spawn(daemon.files.clone().supervise(daemon.clone()));
@@ -112,40 +112,6 @@ impl Helpers {
         }
     }
 
-    /// Phone svc 26 cmd 0 (user tapped Cross Control): make sure a cross-control session
-    /// answers. The helper (`smartconnect-mac-helper cross-control`) runs the svc 26
-    /// session and captures the pointer at the chosen screen edge once accepted.
-    async fn answer_cross_control(self: Arc<Self>, daemon: Arc<Daemon>) {
-        let mut frames = daemon.from_phone.subscribe();
-        loop {
-            let data: Value = match frames.recv().await {
-                Ok((SERVICE_CROSS_CONTROL, d)) => d,
-                Ok(_) | Err(RecvError::Lagged(_)) => continue,
-                Err(RecvError::Closed) => return,
-            };
-            if data.get("cmd").and_then(Value::as_i64) != Some(0) {
-                continue;
-            }
-            if lock_held(&crosscontrol_lock_path()) {
-                info!("helpers: cross control requested by the phone; the running session answers");
-                continue;
-            }
-            match self.spawn(MAC_HELPER, &["cross-control", "--accept"]) {
-                Ok(mut child) => {
-                    let me = self.clone();
-                    tokio::spawn(async move {
-                        let status = child.wait().await;
-                        me.forget(child.id());
-                        info!(?status, "helpers: cross control session ended");
-                    });
-                }
-                Err(e) => {
-                    warn!("helpers: can't start the cross-control helper for the phone's request: {e}");
-                }
-            }
-        }
-    }
-
     /// Phone svc 3 cmd 0 `{isReply:0}` (user tapped Webcam): make sure a webcam helper answers.
     async fn answer_webcam(self: Arc<Self>, daemon: Arc<Daemon>) {
         let mut frames = daemon.from_phone.subscribe();
@@ -184,11 +150,6 @@ impl Helpers {
 /// The helper's single-instance lock; it lives in the same runtime directory as the daemon's.
 pub fn webcam_lock_path() -> PathBuf {
     crate::platform::runtime_dir().join("smartconnect-webcam.lock")
-}
-
-/// The cross-control helper's single-instance lock (same runtime directory).
-pub fn crosscontrol_lock_path() -> PathBuf {
-    crate::platform::runtime_dir().join("smartconnect-crosscontrol.lock")
 }
 
 /// Where the helper `name` is: `$SMARTCONNECT_<NAME>_BIN`, else a file of that name next to

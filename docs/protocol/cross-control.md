@@ -141,11 +141,13 @@ the pointer, so the return position is set with the lock's cursor-position hint.
 
 ## macOS port
 
-- Same session/input protocol. The daemon (`src/helpers_macos.rs`) starts
-  `smartconnect-mac-helper cross-control --accept` when the phone sends svc 26 `cmd 0` and no
-  session holds the single-instance lock (`$TMPDIR/smartconnect/smartconnect-crosscontrol.lock`);
-  tile `"26"` is advertised in the macOS svc 25 cap map.
-- Edge capture is a `CGEventTap` on the helper's main run loop (session tap, default mode):
+- Same session/input protocol. The menu-bar app itself hosts the session: it watches svc 26
+  on the control socket from launch, answers the phone's `cmd 0` (tile tap turns Cross Control
+  on, like the Windows app), and exposes an enable/disable toggle on its Phone page. The daemon
+  only forwards; tile `"26"` is advertised in the macOS svc 25 cap map. (Hosting the tap in the
+  app matters: Accessibility trust is keyed to the signing identity making the tap, so a
+  separately-signed helper binary fails the check even when the app is granted.)
+- Edge capture is a `CGEventTap` on the app's main run loop (session tap, default mode):
   relative deltas come from the events' delta fields, the Mac cursor is warped back to an
   anchor point and hidden while captured, and entry/leave follow the same overshoot rule
   (default exit threshold 12 phone px, 350 ms re-entry cooldown) as the Linux client.

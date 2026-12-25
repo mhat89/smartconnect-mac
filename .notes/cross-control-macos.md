@@ -9,10 +9,9 @@ phone's Cross Control tile (now advertised in the macOS svc 25 cap map).
 
 ## How
 
-- **Daemon** (`src/helpers_macos.rs`): on phone svc 26 `cmd 0`, if no session holds
-  `$TMPDIR/smartconnect/smartconnect-crosscontrol.lock`, spawn
-  `smartconnect-mac-helper cross-control --accept` (same spawn/log/pid-tracking pattern
-  as the webcam answerer). `src/proto.rs`: macOS cap map gains `"26": 1`.
+- **Daemon** (`src/helpers_macos.rs`): originally spawned the helper on phone svc 26
+  `cmd 0` — superseded by the in-app hosting below. `src/proto.rs`: macOS cap map gains
+  `"26": 1` (tile advertised).
 - **Helper** (`macapp/SmartConnectHelper.swift`, new `cross-control` subcommand): a port
   of the Linux client's backend-independent core (svc 26 session state machine, virtual
   cursor with overshoot exit, release-before-leave, in-use cap bit) with a CGEventTap
@@ -60,9 +59,31 @@ Cast to TV (Miracast) was deliberately not part of this change: the Linux projec
 implementation launches GNOME Network Displays, and macOS has no Miracast sender API
 or equivalent tool to launch.
 
+## Update: hosted in the app process (widget toggle)
+
+The first cut spawned the helper binary on the phone's tile tap. On a real machine that
+path died instantly: the helper's Accessibility check failed (exit 1,
+*"Accessibility permission is required"*) even though the user had granted SmartConnect,
+because TCC keys grants to the signing identity of the process making the tap — the
+helper (`app.smartconnect.mac.helper`) is a different identity from the app
+(`app.smartconnect.mac`), and ad-hoc re-signing changes its code hash each build.
+
+Cross Control therefore moved into the menu-bar app itself:
+
+- `CrossControlController` in `macapp/SmartConnectApp.swift` runs the same session
+  logic and CGEventTap, now under the app's own identity, so the normal
+  "allow SmartConnect in Accessibility" grant applies.
+- A toggle on the Phone page (next to Mirror screen / Mobile desktop, like the Windows
+  app) enables/disables it and shows session state; the phone tile tap also turns it on
+  (the app watches svc 26 from launch). Enabling prompts for Accessibility and offers a
+  button opening the settings pane.
+- The daemon no longer spawns a cross-control helper (`helpers_macos.rs` reverted to
+  webcam-only supervision); the helper's `cross-control` subcommand remains for manual
+  CLI use. The tile advertisement (`"26": 1`) is unchanged.
+
 ## Verification
 
 - Swift helper and daemon build warning-free; helper smoke test exits cleanly with the
   Accessibility requirement when untrusted.
-- Status: 🟡 implemented, awaiting end-to-end verification on a device (tile tap →
+- Status: 🟡 implemented, awaiting end-to-end verification on a device (toggle/tile →
   prompt → grant → edge entry/exit).

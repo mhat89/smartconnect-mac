@@ -551,14 +551,16 @@ Needs `wlr-layer-shell`. Pointer constraints, relative pointer and shortcut inhi
 available. Tested only on niri. Options are listed in the
 [reference](#smartconnect-crosscontrol).
 
-**macOS:** the same flow is implemented by the native helper
-(`smartconnect-mac-helper cross-control`, started by the daemon when the phone's Cross Control
-tile is tapped — the tile is advertised by default). Input capture is a `CGEventTap`, so macOS
-asks for the **Accessibility** permission for SmartConnect the first time (System Settings →
-Privacy & Security → Accessibility); grant it, then tap the tile again. The phone edge defaults
-to the right edge of the main screen; push the pointer into it to enter, push back past the
-shared edge (or **Ctrl+Alt+Esc**) to return. The helper's options mirror the Linux client's
-(`--edge`, `--span`, `--gain`, `--exit-px`); status: 🟡 implemented, awaiting device verification.
+**macOS:** the same flow runs inside the SmartConnect app itself. Use the **Cross Control**
+toggle on the app's Phone page (next to Mirror screen), or tap the phone's Cross Control tile
+(advertised by default) to turn it on. Input capture is a `CGEventTap` in the app process, so
+macOS asks for the **Accessibility** permission for SmartConnect the first time (System Settings →
+Privacy & Security → Accessibility — the Phone page links there and shows the session state);
+grant it, then turn Cross Control on again. The phone edge defaults to the right edge of the
+main screen; push the pointer into it to enter, push back past the shared edge (or
+**Ctrl+Alt+Esc**) to return, and toggle it off on the Phone page to stop the session. The
+helper CLI built from the same logic (`smartconnect-mac-helper cross-control`) remains available
+for manual use. Status: 🟡 implemented, awaiting device verification.
 
 ## Feature tiles on the phone
 

@@ -27,6 +27,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The READM
 
 ### Fixed
 
+- macOS Cross Control now runs in the app process with a Phone-page toggle, instead of a spawned
+  helper binary: the helper's own signing identity failed the Accessibility check even when
+  SmartConnect itself was granted, so tile taps died immediately.
 - macOS app: the Notifications widget list no longer empties on every app restart. The daemon
   now persists the recent-notifications list to `notifications-cache.json` (owner-only) and
   restores it at startup; entries cleared in the UI stay cleared across restarts.
