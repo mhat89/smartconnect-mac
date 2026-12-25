@@ -3700,6 +3700,75 @@ final class WebcamController: ObservableObject {
     }
 }
 
+// MARK: - Cast to TV (external MirrorCast launch)
+
+/// "Cast to TV": macOS has no Miracast sender API, so — like the Linux project's
+/// gnome-network-displays launcher — this opens the external MirrorCast app
+/// (DLNA/UPnP screen mirroring to smart TVs), which the user installs separately.
+/// Its PolyForm Noncommercial license keeps it out of this MIT bundle, so it is
+/// launched, never copied in. `$SMARTCONNECT_CAST_BIN` overrides the app/binary path.
+enum CastLauncher {
+    static let bundleID = "design.greenstein.mirrorcast"
+    static let downloadURL = "https://github.com/greensteindesign/mirrorcast-macos/releases/latest"
+
+    static var runningApp: NSRunningApplication? {
+        NSWorkspace.shared.runningApplications.first { $0.bundleIdentifier == bundleID }
+    }
+
+    static var isRunning: Bool { runningApp != nil }
+
+    /// `$SMARTCONNECT_CAST_BIN`, else MirrorCast.app in /Applications or
+    /// ~/Applications, else a `MirrorCast` executable on `$PATH`.
+    static func resolve() -> URL? {
+        if let env = ProcessInfo.processInfo.environment["SMARTCONNECT_CAST_BIN"], !env.isEmpty {
+            let url = URL(fileURLWithPath: env)
+            if FileManager.default.fileExists(atPath: url.path) { return url }
+        }
+        for dir in ["/Applications", NSHomeDirectory() + "/Applications"] {
+            let url = URL(fileURLWithPath: dir).appendingPathComponent("MirrorCast.app")
+            if FileManager.default.isExecutableFile(atPath: url.appendingPathComponent("Contents/MacOS/MirrorCast").path) {
+                return url
+            }
+        }
+        let pathEnv = ProcessInfo.processInfo.environment["PATH"] ?? "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
+        for dir in pathEnv.split(separator: ":") {
+            let url = URL(fileURLWithPath: String(dir)).appendingPathComponent("MirrorCast")
+            if FileManager.default.isExecutableFile(atPath: url.path) { return url }
+        }
+        return nil
+    }
+
+    /// Launches MirrorCast if stopped, quits it if running. Returns a status line for the UI.
+    @MainActor
+    static func toggle() -> String {
+        if let app = runningApp {
+            app.terminate()
+            return "MirrorCast stopped."
+        }
+        guard let url = resolve() else {
+            return "MirrorCast is not installed. Install it from \(downloadURL) (or set SMARTCONNECT_CAST_BIN), then try again."
+        }
+        if url.pathExtension == "app" {
+            NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+                if let error {
+                    NSLog("SmartConnect: Cast to TV: launch failed: %@", error.localizedDescription as NSString)
+                }
+            }
+            return "MirrorCast launched — pick your TV in its menu-bar menu."
+        }
+        let p = Process()
+        p.executableURL = url
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        do {
+            try p.run()
+            return "MirrorCast launched — pick your TV in its menu-bar menu."
+        } catch {
+            return "Couldn't launch \(url.path): \(error.localizedDescription)"
+        }
+    }
+}
+
 // MARK: - Cross Control (in-app, edge-triggered pointer/keyboard sharing)
 //
 // Runs in this process (not the `smartconnect-mac-helper` binary): the Accessibility
@@ -7359,6 +7428,7 @@ struct PhoneView: View {
     fileprivate var _cc: ObservedObject<CrossControlController> = ObservedObject(wrappedValue: CrossControlController.shared)
     private var cc: CrossControlController { _cc.wrappedValue }
     fileprivate var _showPairing: State<Bool> = State(initialValue: false)
+    @State private var castRunning = false
 
     var body: some View {
         ScrollView {
@@ -7433,6 +7503,16 @@ struct PhoneView: View {
                         Label("Mobile desktop", systemImage: "desktopcomputer")
                     }
                     .disabled(daemon.status?.connected != true)
+                    // Cast to TV: macOS has no Miracast sender, so this launches the
+                    // external MirrorCast app (DLNA) when installed — see CastLauncher.
+                    Button {
+                        daemon.lastMessage = CastLauncher.toggle()
+                        castRunning = CastLauncher.isRunning
+                    } label: {
+                        Label(castRunning ? "Stop Cast" : "Cast to TV", systemImage: "tv")
+                    }
+                    .help("Mirror this Mac's screen to a smart TV via MirrorCast (DLNA); installs separately")
+                    .onAppear { castRunning = CastLauncher.isRunning }
                     // Cross Control: same toggle the Windows app shows. Push the pointer
                     // into the right screen edge to take over the phone, push back (or
                     // Ctrl+Alt+Esc) to return. Needs Accessibility permission.

@@ -562,6 +562,15 @@ main screen; push the pointer into it to enter, push back past the shared edge (
 helper CLI built from the same logic (`smartconnect-mac-helper cross-control`) remains available
 for manual use. Status: 🟡 implemented, awaiting device verification.
 
+**Cast to TV (macOS):** the Phone page's **Cast to TV** button launches the external
+[MirrorCast](https://github.com/greensteindesign/mirrorcast-macos) app if it is installed
+(`/Applications/MirrorCast.app`, `~/Applications/MirrorCast.app`, a `MirrorCast` binary on
+`$PATH`, or `$SMARTCONNECT_CAST_BIN`), and quits it when clicked again while running. macOS has
+no Miracast sender API (true Miracast needs Wi-Fi Direct, which macOS does not expose to apps),
+so MirrorCast mirrors the screen to DLNA/UPnP smart TVs instead. It is a separate, free
+(noncommercial-licensed) app installed by the user — Screen Recording permission for it is
+handled by MirrorCast itself. If it is not found, the button's status line links its releases page.
+
 ## Feature tiles on the phone
 
 Status: ✅

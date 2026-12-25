@@ -172,6 +172,7 @@ of the phone app may behave differently. See [known limitations](#known-limitati
 | Hotspot tile | 🟡 | The phone starts a hotspot with PC-chosen credentials. |
 | Webcam tile (phone camera as a Mac camera) | ✅ | Start **Webcam** from the phone tile or menu-bar panel. Choose **OBS Virtual Camera** in FaceTime, Zoom or your browser, or use the in-app live preview (no OBS needed). The panel controls the lens, light and zoom. Video runs at 1280×720 at 30 fps, scaled to 1920×1080. Requires GStreamer, which can stay closed. See [webcam setup](docs/usage.md#phone-as-a-webcam). |
 | Cross Control (mouse/keyboard sharing) | 🟡 | Push the mouse past the right screen edge to control the phone; push back (or Ctrl+Alt+Esc) to return. Toggle it from the Phone page (or the phone's Cross Control tile). Needs Accessibility permission for SmartConnect (System Settings → Privacy & Security). |
+| Cast to TV | 🟡 | The Phone page's **Cast to TV** button launches the external MirrorCast app (DLNA mirroring to smart TVs; install it separately) — macOS has no Miracast sender API. |
 | Phone as a display | ❌ | Available only in the Linux project. |
 
 </details>

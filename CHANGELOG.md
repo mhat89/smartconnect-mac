@@ -10,6 +10,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The READM
 
 ### Added
 
+- macOS Cast to TV: the Phone page's **Cast to TV** button launches the external MirrorCast app
+  (DLNA screen mirroring to smart TVs) if installed, mirroring the Linux app's
+  gnome-network-displays launcher — macOS has no Miracast sender API, and MirrorCast's
+  Noncommercial license keeps it unbundled.
 - macOS Cross Control: push the mouse past the right screen edge to control the phone (pointer,
   clicks, wheel and keyboard over svc 16), push back or press Ctrl+Alt+Esc to return. Started
   from the phone's Cross Control tile; needs the Accessibility permission for SmartConnect.
