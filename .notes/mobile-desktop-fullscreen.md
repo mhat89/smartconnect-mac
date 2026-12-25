@@ -48,6 +48,18 @@ The page now coalesces motion per `requestAnimationFrame`: the latest framed pos
 is kept and posted at most once per display frame. Buttons/wheel/keys stay immediate.
 (Inherent WebRTC encode/network latency of the phone stream itself is unchanged.)
 
+## Desktop resolution escalation (svc 1 cmd 33)
+
+Fullscreen upscaling made the desktop stream look like 540p: the phone streams at its own
+desktop-resolution setting (which can be well below the advertised 1920×1080 bound), and the
+fullscreen window magnifies that. Service 1 `cmd 33` (version 6+, we advertise 10) lets the PC
+request a desktop-mode resolution at runtime. `sendAnswer` now sends it once for a `desktop`
+session whose learned stream size is below 1920×1080, asking for 1920×1080; a resulting repeat
+`cmd 3` with the new size is handled by the existing learn/refit path (cover adapts). Only
+escalates, never shrinks. Whether the phone honours it over its own setting is unverified —
+the phone-side desktop resolution setting remains the fallback lever. The host also logs the
+learned stream size (`stream size WxH`) for diagnosis.
+
 ## Verification
 
 - App builds warning-free, installed and re-signed into the bundle.

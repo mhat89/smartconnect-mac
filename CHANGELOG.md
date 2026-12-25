@@ -34,6 +34,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The READM
 
 ### Fixed
 
+- macOS Mobile Desktop: when the phone streams below 1920×1080 (its own desktop-resolution
+  setting), the app now asks it for 1920×1080 via service 1 cmd 33 after answering the offer,
+  instead of upscaling a small stream to fullscreen.
 - macOS stream windows: pointer motion posted over the bridge is now coalesced to one update
   per display frame (latest position wins), so the phone pointer no longer trails further and
   further behind the cursor during fast mouse movement in Mirror/Desktop/app streams.

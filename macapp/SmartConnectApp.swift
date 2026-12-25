@@ -11608,6 +11608,9 @@ final class StreamHost: NSObject, WKScriptMessageHandler, ObservableObject {
         finishInflight(pkg, ok: true, why: "offer")
         s.learnDisplay(body)
         s.learnStreamSize(body)
+        if let (w, h) = s.stream {
+            NSLog("SmartConnect: stream \(s.sid) (\(pkg)): stream size \(w)x\(h)")
+        }
         // The ICE filter prefers the daemon's pcAddress, so resolve it before the window opens.
         StreamHost.pcAddress { [weak self] addr in
             guard let self, self.sessions[sid] === s else { return }
@@ -11865,6 +11868,17 @@ final class StreamHost: NSObject, WKScriptMessageHandler, ObservableObject {
         // One heartbeat right away; the 30 s cadence keeps every later session alive.
         send15(9, nil)
         lastHb = Date()
+        // Desktop resolution: the phone streams at its own desktop-resolution setting when it
+        // fits the bound we advertised (1920x1080), which can be well below that — upscaled to a
+        // fullscreen window it looks like 540p. Service 1 cmd 33 (version 6+) lets the PC ask
+        // for a specific desktop-mode resolution instead; only escalate, never shrink.
+        if s.pkg == "desktop", let (w, h) = s.stream, w < 1920 || h < 1080 {
+            NSLog("SmartConnect: stream \(s.sid) (desktop): stream is \(w)x\(h); asking the phone for 1920x1080 (svc 1 cmd 33)")
+            sender().send(service: 1, payload: [
+                "cmd": "send", "service": 1,
+                "data": ["ver": "1", "cmd": 33, "resolution": ["width": 1920, "height": 1080]],
+            ])
+        }
         if s.headless {
             // Safety net: if cmd 13 never arrives (the intent did not run), don't keep the
             // headless session forever (the Linux host caps at 12 s after cmd 4).

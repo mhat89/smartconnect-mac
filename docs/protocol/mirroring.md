@@ -151,7 +151,10 @@ sequenceDiagram
 - **Desktop size:** for `"desktop"` the phone uses its own desktop resolution setting when it fits
   inside the PC's `width x height` from service 15 `cmd 1`, else the PC's size (limited by the
   encoder), and derives the desktop density from `phyWidth`/`phyHeight` (millimetres) (OBSERVED,
-  phone app). This project sends the resolution from the phone's `cmd 0` (or 1920x1080).
+  phone app). This project sends the resolution from the phone's `cmd 0` (or 1920x1080). When the
+  learned stream size is still below 1920x1080, the macOS host also asks for 1920x1080 with
+  service 1 `cmd 33` right after answering the offer (the phone's setting may be lower; whether
+  it honours `cmd 33` over that setting is INFERRED, OBSERVED only that the command exists).
 - Switching between mirror and virtual phone while connected keeps the same service 15 session;
   the content and `displayId` change (OBSERVED, phone app).
 
