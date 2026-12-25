@@ -36,9 +36,21 @@ A borderless window pinned over the screen looks right but does nothing about th
 Dock and menu bar: `.hideDock`/`.hideMenuBar` are only honoured while the app is in
 AppKit fullscreen. (Reference implementation reached the same conclusion.)
 
+## Pointer-move coalescing (stream page)
+
+Desktop/mirror input felt laggy: the page posted a bridge message for *every*
+`pointermove` (trackpads fire >100/s), each becoming a MainActor task + socket write
++ daemon forward + WebSocket frame, so the phone pointer trailed further and further
+behind the real cursor. CPU sampling during a session showed no saturation
+(WebContent ~28% of one core at peak), confirming queueing rather than rendering.
+
+The page now coalesces motion per `requestAnimationFrame`: the latest framed position
+is kept and posted at most once per display frame. Buttons/wheel/keys stay immediate.
+(Inherent WebRTC encode/network latency of the phone stream itself is unchanged.)
+
 ## Verification
 
 - App builds warning-free, installed and re-signed into the bundle.
 - Status: 🟡 implemented (ported from the mod fork where it was used daily);
   awaiting a quick on-device check here (Desktop → fullscreen, floating button
-  exit/re-enter, rotation while fullscreen).
+  exit/re-enter, rotation while fullscreen, pointer feel after coalescing).

@@ -12309,9 +12309,23 @@ enum StreamPage {
               return {x: Math.max(0, Math.min(video.videoWidth - 1, x)),
                       y: Math.max(0, Math.min(video.videoHeight - 1, y))};
             }
+            // Coalesce motion to one input per display frame (latest position wins): trackpads
+            // fire pointermove far faster than the bridge→host→daemon→phone path drains it, and
+            // the queueing made the phone pointer trail ever further behind the real cursor.
+            let pendingMove = { p: null, scheduled: false };
             video.addEventListener('pointermove', (e) => {
               const p = framed(e);
-              if (p) post({kind: 'input', data: {op: 'move', x: p.x, y: p.y}});
+              if (!p) return;
+              pendingMove.p = p;
+              if (pendingMove.scheduled) return;
+              pendingMove.scheduled = true;
+              requestAnimationFrame(() => {
+                pendingMove.scheduled = false;
+                if (pendingMove.p) {
+                  post({kind: 'input', data: {op: 'move', x: pendingMove.p.x, y: pendingMove.p.y}});
+                  pendingMove.p = null;
+                }
+              });
             });
             video.addEventListener('pointerdown', (e) => {
               video.setPointerCapture(e.pointerId);

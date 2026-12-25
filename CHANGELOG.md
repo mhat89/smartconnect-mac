@@ -34,6 +34,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The READM
 
 ### Fixed
 
+- macOS stream windows: pointer motion posted over the bridge is now coalesced to one update
+  per display frame (latest position wins), so the phone pointer no longer trails further and
+  further behind the cursor during fast mouse movement in Mirror/Desktop/app streams.
 - macOS Cross Control now runs in the app process with a Phone-page toggle, instead of a spawned
   helper binary: the helper's own signing identity failed the Accessibility check even when
   SmartConnect itself was granted, so tile taps died immediately.
