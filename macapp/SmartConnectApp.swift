@@ -11,6 +11,8 @@ import CoreAudio
 import CoreImage
 import CoreImage.CIFilterBuiltins
 import Foundation
+import QuickLookThumbnailing
+import QuickLookUI
 import ServiceManagement
 import SwiftUI
 import UniformTypeIdentifiers
@@ -37,6 +39,12 @@ enum Paths {
     /// Cached phone app list (service 17 `cmd 1`), so the app grid (Streams on the Phone page
     /// and the panel) opens instantly even before the phone answers the fresh request.
     static let appsCache = cache.appendingPathComponent("apps-cache.json")
+    /// Cached gallery list, so the Gallery tile shows the last photos the instant the app opens
+    /// or the phone reconnects, before the fresh `gallery_list` answers over the phone link.
+    static let galleryItemsCache = cache.appendingPathComponent("gallery-items.json")
+    /// Cached phone-storage preview, so the Files tile shows the last folders/files while the
+    /// macFUSE volume is still re-mounting after a reconnect.
+    static let filesPreviewCache = cache.appendingPathComponent("files-preview.json")
     /// Monochrome template of the real app mark (from `AppIconSource.png`) for the menu-bar
     /// status item. Bundled as `MenuBarIcon.png` / `MenuBarIcon@2x.png`.
     static let menuBarIcon: NSImage = {
@@ -199,7 +207,7 @@ enum CallUX {
 /// run, and the streamed dialer app is never opened. When the dialer's action labels don't
 /// match the known roles, plain labelled buttons list what the phone offers.
 private struct CallCardView: View {
-    private var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
+    var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
     private var daemon: DaemonClient { _daemon.wrappedValue }
     let note: PhoneNotification
     /// Compact: used inside notification rows. Full: the header cards.
@@ -417,7 +425,7 @@ final class CallPanelController: NSObject {
 }
 
 private struct CallPanelContent: View {
-    private var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
+    fileprivate var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
     private var daemon: DaemonClient { _daemon.wrappedValue }
 
     var body: some View {
@@ -516,12 +524,16 @@ private struct CallCardBackground: View {
 
     var body: some View {
         Group {
+            #if compiler(>=6.2)
             if #available(macOS 26.0, *) {
                 Color.clear
                     .glassEffect(.regular, in: shape)
             } else {
                 shape.fill(.ultraThinMaterial)
             }
+            #else
+            shape.fill(.ultraThinMaterial)
+            #endif
         }
         .overlay(shape.strokeBorder(Color.clear, lineWidth: 1))
     }
@@ -704,21 +716,21 @@ final class CallMenuBarController: NSObject {
 /// Call popover content inside the menu-bar pill: caller ID (name + the dialer's detail line),
 /// the running timer and Mute / Speaker / End — or Accept / Decline while it still rings.
 private struct CallMenuContent: View {
-    private var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
+    fileprivate var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
     private var daemon: DaemonClient { _daemon.wrappedValue }
     /// Local toggles reflect the Mac's audio devices when the call rides Bluetooth.
-    private var _mute: State<Bool> = State(initialValue: CallAudio.inputMuted())
+    fileprivate var _mute: State<Bool> = State(initialValue: CallAudio.inputMuted())
     private var mute: Bool {
         get { _mute.wrappedValue }
         nonmutating set { _mute.wrappedValue = newValue }
     }
-    private var _loud: State<Bool> = State(initialValue: false)
+    fileprivate var _loud: State<Bool> = State(initialValue: false)
     private var loud: Bool {
         get { _loud.wrappedValue }
         nonmutating set { _loud.wrappedValue = newValue }
     }
     /// The output volume to put back when "Speaker" is switched off.
-    private var _restoreVolume: State<Float32?> = State(initialValue: nil)
+    fileprivate var _restoreVolume: State<Float32?> = State(initialValue: nil)
     private var restoreVolume: Float32? {
         get { _restoreVolume.wrappedValue }
         nonmutating set { _restoreVolume.wrappedValue = newValue }
@@ -1497,12 +1509,12 @@ private struct NotificationBannerView: View {
     let onReply: (String) -> Void
 
     // Manual State expansion: Command Line Tools ship SwiftUI without the macro plugin.
-    private var _replying: State<Bool> = State(initialValue: false)
+    var _replying: State<Bool> = State(initialValue: false)
     private var replying: Bool {
         get { _replying.wrappedValue }
         nonmutating set { _replying.wrappedValue = newValue }
     }
-    private var _replyText: State<String> = State(initialValue: "")
+    var _replyText: State<String> = State(initialValue: "")
     private var replyText: String {
         get { _replyText.wrappedValue }
         nonmutating set { _replyText.wrappedValue = newValue }
@@ -2904,7 +2916,7 @@ struct SmartConnectApp: App {
     // @EnvironmentObject / @Environment sugar cannot be expanded here. These declarations are
     // the equivalent manual expansion; they can be switched back to attributes when built
     // with a full Xcode toolchain.
-    private var _daemon: StateObject<DaemonClient> = StateObject(wrappedValue: DaemonClient.shared)
+    fileprivate var _daemon: StateObject<DaemonClient> = StateObject(wrappedValue: DaemonClient.shared)
     private var daemon: DaemonClient { _daemon.wrappedValue }
 
     var body: some Scene {
@@ -2922,14 +2934,14 @@ struct SmartConnectApp: App {
 }
 
 struct MenuContent: View {
-    private var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
+    fileprivate var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
     private var daemon: DaemonClient { _daemon.wrappedValue }
-    private var _host: ObservedObject<StreamHost> = ObservedObject(wrappedValue: StreamHost.shared)
+    fileprivate var _host: ObservedObject<StreamHost> = ObservedObject(wrappedValue: StreamHost.shared)
     private var host: StreamHost { _host.wrappedValue }
     // The panel hosts the Phone (with the streaming controls), Messages and Notifications
     // sections directly (they used to be reachable only through the main window); the
     // full-sized pages stay there too.
-    private var _section: State<Int> = State(initialValue: 0)
+    fileprivate var _section: State<Int> = State(initialValue: 0)
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -3214,7 +3226,7 @@ private struct MenuRowButton: View {
     let title: String
     let icon: String
     let action: () -> Void
-    private var _hover: State<Bool> = State(initialValue: false)
+    fileprivate var _hover: State<Bool> = State(initialValue: false)
 
     var body: some View {
         Button(action: action) {
@@ -3243,9 +3255,9 @@ private struct MenuRowButton: View {
 /// and mirror actions live in the device card above; the app list stays in the main window, so the
 /// menu bar panel does not turn into a second app launcher.
 struct MenuPhoneSection: View {
-    private var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
+    fileprivate var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
     private var daemon: DaemonClient { _daemon.wrappedValue }
-    private var _host: ObservedObject<StreamHost> = ObservedObject(wrappedValue: StreamHost.shared)
+    fileprivate var _host: ObservedObject<StreamHost> = ObservedObject(wrappedValue: StreamHost.shared)
     private var host: StreamHost { _host.wrappedValue }
 
     var body: some View {
@@ -3377,7 +3389,7 @@ final class WebcamController: ObservableObject {
 
 /// The Webcam row of the menu panel's Phone card, like the Windows app's camera controls.
 struct WebcamControls: View {
-    private var _cam: ObservedObject<WebcamController> = ObservedObject(wrappedValue: WebcamController.shared)
+    fileprivate var _cam: ObservedObject<WebcamController> = ObservedObject(wrappedValue: WebcamController.shared)
     private var cam: WebcamController { _cam.wrappedValue }
 
     var body: some View {
@@ -3503,17 +3515,17 @@ private struct StreamAppSections: View {
 /// The menu panel's Messages section: compact conversations; a selected thread becomes a
 /// mini-conversation with a composer, mirroring the *Messages* page of the window.
 struct MenuMessagesSection: View {
-    private var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
+    fileprivate var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
     private var daemon: DaemonClient { _daemon.wrappedValue }
 
-    private var _threads: State<[[String: Any]]> = State(initialValue: [])
+    fileprivate var _threads: State<[[String: Any]]> = State(initialValue: [])
     private var threads: [[String: Any]] { _threads.wrappedValue }
-    private var _selected: State<String?> = State(initialValue: nil)
+    fileprivate var _selected: State<String?> = State(initialValue: nil)
     private var selected: String? { _selected.wrappedValue }
-    private var _messages: State<[SMSMsg]> = State(initialValue: [])
+    fileprivate var _messages: State<[SMSMsg]> = State(initialValue: [])
     private var messages: [SMSMsg] { _messages.wrappedValue }
-    private var _draft: State<String> = State(initialValue: "")
-    private var _copiedId: State<Int?> = State(initialValue: nil)
+    fileprivate var _draft: State<String> = State(initialValue: "")
+    fileprivate var _copiedId: State<Int?> = State(initialValue: nil)
     private var copiedId: Int? { _copiedId.wrappedValue }
 
     private static let timeFmt: DateFormatter = {
@@ -3744,20 +3756,20 @@ struct MenuMessagesSection: View {
 }
 
 struct MenuNotificationsSection: View {
-    private var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
+    fileprivate var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
     private var daemon: DaemonClient { _daemon.wrappedValue }
-    private var _replying: State<PhoneNotification?> = State(initialValue: nil)
+    fileprivate var _replying: State<PhoneNotification?> = State(initialValue: nil)
     private var replying: PhoneNotification? {
         get { _replying.wrappedValue }
         nonmutating set { _replying.wrappedValue = newValue }
     }
-    private var _replyText: State<String> = State(initialValue: "")
+    fileprivate var _replyText: State<String> = State(initialValue: "")
     private var replyText: String {
         get { _replyText.wrappedValue }
         nonmutating set { _replyText.wrappedValue = newValue }
     }
     /// Keys whose "Copy OTP" pill just showed "Copied"; reset after 1.5 s (Messages-page style).
-    private var _copied: State<Set<String>> = State(initialValue: [])
+    fileprivate var _copied: State<Set<String>> = State(initialValue: [])
     private var copied: Set<String> { _copied.wrappedValue }
 
     var body: some View {
@@ -3874,6 +3886,7 @@ struct GlassSurfaceModifier: ViewModifier {
     var interactive = false
     var tint: Color? = nil
 
+    #if compiler(>=6.2)
     @available(macOS 26.0, *)
     private var glass: Glass {
         var g = Glass.regular
@@ -3881,19 +3894,29 @@ struct GlassSurfaceModifier: ViewModifier {
         if let tint { g = g.tint(tint) }
         return g
     }
+    #endif
 
     func body(content: Content) -> some View {
         Group {
+            #if compiler(>=6.2)
             if #available(macOS 26.0, *) {
                 content.glassEffect(glass, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             } else {
-                content
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8))
-                    .shadow(color: .black.opacity(0.12), radius: 12, y: 5)
+                fallback(content)
             }
+            #else
+            fallback(content)
+            #endif
         }
+    }
+
+    @ViewBuilder
+    private func fallback(_ content: Content) -> some View {
+        content
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8))
+            .shadow(color: .black.opacity(0.12), radius: 12, y: 5)
     }
 }
 
@@ -3915,35 +3938,44 @@ private struct GlassGroup<Content: View>: View {
     }
 
     var body: some View {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             GlassEffectContainer(spacing: spacing) { content }
         } else {
             content
         }
+        #else
+        content
+        #endif
     }
 }
 
 extension View {
     @ViewBuilder
     fileprivate func homeGlassID<ID: Hashable & Sendable>(_ id: ID, in namespace: Namespace.ID) -> some View {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             glassEffectID(id, in: namespace)
                 .glassEffectTransition(.matchedGeometry)
         } else {
             self
         }
+        #else
+        self
+        #endif
     }
 }
 
 // MARK: - Home (bento dashboard)
 
 private enum HomeTile: String, CaseIterable, Hashable, Sendable {
-    case apps, gallery, send, notifications
+    case apps, gallery, files, send, notifications
 
     var title: String {
         switch self {
         case .apps: return "App streaming"
         case .gallery: return "Gallery"
+        case .files: return "Files"
         case .send: return "Send files"
         case .notifications: return "Notifications"
         }
@@ -3953,6 +3985,7 @@ private enum HomeTile: String, CaseIterable, Hashable, Sendable {
         switch self {
         case .apps: return "play.rectangle.fill"
         case .gallery: return "photo.on.rectangle"
+        case .files: return "folder.fill"
         case .send: return "paperplane.fill"
         case .notifications: return "bell.fill"
         }
@@ -3962,6 +3995,7 @@ private enum HomeTile: String, CaseIterable, Hashable, Sendable {
         switch self {
         case .apps: return Color(red: 0.24, green: 0.50, blue: 0.96)
         case .gallery: return Color(red: 0.69, green: 0.36, blue: 0.92)
+        case .files: return Color(red: 0.18, green: 0.62, blue: 0.85)
         case .send: return Color(red: 0.13, green: 0.69, blue: 0.51)
         case .notifications: return Color(red: 0.96, green: 0.54, blue: 0.18)
         }
@@ -3971,7 +4005,7 @@ private enum HomeTile: String, CaseIterable, Hashable, Sendable {
 /// Soft colour wash behind the bento so the glass surfaces have something to refract. Adapts to
 /// light and dark appearance.
 private struct HomeBackdrop: View {
-    private var _scheme: Environment<ColorScheme> = Environment(\.colorScheme)
+    fileprivate var _scheme: Environment<ColorScheme> = Environment(\.colorScheme)
     private var scheme: ColorScheme { _scheme.wrappedValue }
 
     var body: some View {
@@ -4031,12 +4065,12 @@ private enum HomePane: Hashable, Sendable {
 /// Home page: the bento dashboard. Tapping a tile expands it in place; the back button returns to
 /// the grid. Phone, Messages and Settings use the same pane, opened from the header or menu bar.
 struct HomeView: View {
-    private var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
+    fileprivate var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
     private var daemon: DaemonClient { _daemon.wrappedValue }
-    private var _bridge: ObservedObject<WindowActionBridge> = ObservedObject(wrappedValue: WindowActionBridge.shared)
-    private var _expanded: State<HomePane?> = State(initialValue: nil)
-    private var _showPairing: State<Bool> = State(initialValue: false)
-    private var _ns: Namespace = Namespace()
+    fileprivate var _bridge: ObservedObject<WindowActionBridge> = ObservedObject(wrappedValue: WindowActionBridge.shared)
+    fileprivate var _expanded: State<HomePane?> = State(initialValue: nil)
+    fileprivate var _showPairing: State<Bool> = State(initialValue: false)
+    fileprivate var _ns: Namespace = Namespace()
     private var expanded: HomePane? { _expanded.wrappedValue }
 
     var body: some View {
@@ -4110,12 +4144,14 @@ struct HomeView: View {
 }
 
 private struct HomeDashboard: View {
-    private var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
+    fileprivate var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
     private var daemon: DaemonClient { _daemon.wrappedValue }
-    private var _host: ObservedObject<StreamHost> = ObservedObject(wrappedValue: StreamHost.shared)
+    fileprivate var _host: ObservedObject<StreamHost> = ObservedObject(wrappedValue: StreamHost.shared)
     private var host: StreamHost { _host.wrappedValue }
-    private var _store: ObservedObject<GalleryStore> = ObservedObject(wrappedValue: GalleryStore.shared)
+    fileprivate var _store: ObservedObject<GalleryStore> = ObservedObject(wrappedValue: GalleryStore.shared)
     private var store: GalleryStore { _store.wrappedValue }
+    fileprivate var _storage: ObservedObject<PhoneStorageStore> = ObservedObject(wrappedValue: PhoneStorageStore.shared)
+    private var storage: PhoneStorageStore { _storage.wrappedValue }
 
     let namespace: Namespace.ID
     let onOpen: (HomeTile) -> Void
@@ -4173,6 +4209,10 @@ private struct HomeDashboard: View {
                         galleryPreview
                     }
                     .frame(height: 210)
+                    HomeTileCard(tile: .files, namespace: namespace, action: { onOpen(.files) }) {
+                        filesPreview
+                    }
+                    .frame(height: 190)
                     HomeTileCard(tile: .send, namespace: namespace, action: { onOpen(.send) }) {
                         sendPreview
                     }
@@ -4202,15 +4242,21 @@ private struct HomeDashboard: View {
                     .frame(width: rightWidth, height: topHeight)
                 }
                 HStack(spacing: gap) {
+                    let thirdWidth = max((width - gap * 2) / 3, 1)
+                    HomeTileCard(tile: .files, namespace: namespace, action: { onOpen(.files) }) {
+                        filesPreview
+                    }
+                    .frame(width: thirdWidth, height: bottomHeight)
+
                     HomeTileCard(tile: .send, namespace: namespace, action: { onOpen(.send) }) {
                         sendPreview
                     }
-                    .frame(width: rightWidth, height: bottomHeight)
+                    .frame(width: thirdWidth, height: bottomHeight)
 
                     HomeTileCard(tile: .notifications, namespace: namespace, action: { onOpen(.notifications) }) {
                         notificationsPreview
                     }
-                    .frame(width: leftWidth, height: bottomHeight)
+                    .frame(width: thirdWidth, height: bottomHeight)
                 }
             }
         }
@@ -4314,6 +4360,78 @@ private struct HomeDashboard: View {
                 .clipped()
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .onAppear { store.requestThumbnail(item.id) }
+        } else {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.primary.opacity(0.05))
+                .frame(width: width, height: height)
+        }
+    }
+
+    private var filesPreview: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            tileHeader(.files, subtitle: {
+                if !connected { return "Connect your phone to browse its files" }
+                if !storage.mounted { return "Tap to mount & browse \(phoneName)" }
+                if storage.readError != nil { return "Mounted but unreadable — tap for details" }
+                if storage.volumes.isEmpty { return "Mounting \(phoneName)…" }
+                return "Files & folders on \(phoneName)"
+            }())
+            Group {
+                if storage.readError != nil {
+                    VStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 26))
+                            .foregroundStyle(.orange)
+                        Text("Mounted, but not readable")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                } else if storage.previewEntries.isEmpty {
+                    VStack(spacing: 6) {
+                        Image(systemName: "folder.fill")
+                            .font(.system(size: 26))
+                            .foregroundStyle(HomeTile.files.tint.opacity(0.85))
+                        Text(connected ? "Your phone's storage, browsable here" : "Connect to browse storage")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                } else {
+                    let picks = Array(storage.previewEntries.prefix(4))
+                    GeometryReader { geo in
+                        let cellW = max((geo.size.width - 6) / 2, 1)
+                        let cellH = max((geo.size.height - 6) / 2, 1)
+                        VStack(spacing: 6) {
+                            HStack(spacing: 6) {
+                                fileMosaicCell(picks, 0, width: cellW, height: cellH)
+                                fileMosaicCell(picks, 1, width: cellW, height: cellH)
+                            }
+                            HStack(spacing: 6) {
+                                fileMosaicCell(picks, 2, width: cellW, height: cellH)
+                                fileMosaicCell(picks, 3, width: cellW, height: cellH)
+                            }
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+        }
+        .task {
+            while !Task.isCancelled {
+                await storage.refresh()
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func fileMosaicCell(_ picks: [BrowserEntry], _ index: Int,
+                                width: CGFloat, height: CGFloat) -> some View {
+        if index < picks.count {
+            PhoneFileMosaicCell(entry: picks[index])
+                .frame(width: width, height: height)
+                .clipped()
         } else {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(Color.primary.opacity(0.05))
@@ -4490,7 +4608,7 @@ private struct HomeTileCard<Content: View>: View {
     let namespace: Namespace.ID
     let action: () -> Void
     private let content: Content
-    private var _hover: State<Bool> = State(initialValue: false)
+    fileprivate var _hover: State<Bool> = State(initialValue: false)
 
     init(tile: HomeTile, namespace: Namespace.ID, action: @escaping () -> Void,
          @ViewBuilder content: () -> Content) {
@@ -4519,7 +4637,7 @@ private struct HomeTileCard<Content: View>: View {
 
 /// The top device strip on Home: name, live status pills, and the quick stream actions.
 private struct HomeHeader: View {
-    private var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
+    fileprivate var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
     private var daemon: DaemonClient { _daemon.wrappedValue }
 
     private var connected: Bool { daemon.status?.connected == true }
@@ -4657,7 +4775,7 @@ private struct HomeHeader: View {
 
 /// The expanded view for one Home tile or section, with a glass back button and the full content.
 private struct HomeExpandedPane: View {
-    private var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
+    fileprivate var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
     private var daemon: DaemonClient { _daemon.wrappedValue }
 
     let pane: HomePane
@@ -4695,6 +4813,8 @@ private struct HomeExpandedPane: View {
                     appsContent
                 case .tile(.gallery):
                     GalleryView(embedded: true)
+                case .tile(.files):
+                    PhoneFilesPane()
                 case .tile(.send):
                     SendFilesHomeView()
                 case .tile(.notifications):
@@ -4733,12 +4853,20 @@ private struct HomeExpandedPane: View {
 
 /// The Send files expanded view: a drop target plus recently received files from the phone.
 private struct SendFilesHomeView: View {
-    private var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
+    fileprivate var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
     private var daemon: DaemonClient { _daemon.wrappedValue }
-    private var _sender: ObservedObject<FileSender> = ObservedObject(wrappedValue: FileSender.shared)
+    fileprivate var _sender: ObservedObject<FileSender> = ObservedObject(wrappedValue: FileSender.shared)
     private var sender: FileSender { _sender.wrappedValue }
-    private var _targeted: State<Bool> = State(initialValue: false)
+    fileprivate var _targeted: State<Bool> = State(initialValue: false)
     private var targeted: Bool { _targeted.wrappedValue }
+    fileprivate var _storage: State<[String: Any]> = State(initialValue: [:])
+    private var storage: [String: Any] { _storage.wrappedValue }
+    fileprivate var _storageBusy: State<Bool> = State(initialValue: false)
+    private var storageBusy: Bool { _storageBusy.wrappedValue }
+    fileprivate var _storageMessage: State<String> = State(initialValue: "")
+    private var storageMessage: String { _storageMessage.wrappedValue }
+    fileprivate var _browseVolume: State<PhoneVolume?> = State(initialValue: nil)
+    private var browseVolume: PhoneVolume? { _browseVolume.wrappedValue }
 
     private var connected: Bool { daemon.status?.connected == true }
     private var phoneName: String {
@@ -4748,6 +4876,12 @@ private struct SendFilesHomeView: View {
         return model.isEmpty ? "your phone" : model
     }
     private var recentFiles: [ReceivedFile] { daemon.status?.recentFiles ?? [] }
+
+    /// The phone's storage mounted under `/Volumes` (macFUSE): Finder lists it in the sidebar and
+    /// the browser below reads the same volumes, so files and folders show up here too.
+    private var storageMounted: Bool { storage["mounted"] as? Bool ?? false }
+    private var storageAvailable: Bool { storage["available"] as? Bool ?? true }
+    private var storageVolumes: [String] { storage["volumes"] as? [String] ?? [] }
 
     var body: some View {
         ScrollView {
@@ -4820,6 +4954,8 @@ private struct SendFilesHomeView: View {
                         .strokeBorder(Color.orange.opacity(0.30), lineWidth: 1))
                 }
 
+                storageSection
+
                 if !recentFiles.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Recently received").font(.headline)
@@ -4853,6 +4989,99 @@ private struct SendFilesHomeView: View {
             }
             .padding(8)
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .task {
+            while !Task.isCancelled {
+                await refreshStorage()
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+            }
+        }
+        .sheet(item: _browseVolume.projectedValue) { volume in
+            PhoneFilesBrowser(volumeRoot: volume.root, showsDone: true)
+                .frame(minWidth: 720, minHeight: 560)
+        }
+    }
+
+    /// The phone's partitions: mounted under `/Volumes` so Finder shows them in the sidebar, and
+    /// browsable right here like the gallery. The daemon supervises the macFUSE mount; this card
+    /// reflects its state and drives the Mount/Unmount buttons.
+    private var storageSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                Image(systemName: storageMounted ? "externaldrive.fill.badge.checkmark" : "externaldrive")
+                    .font(.system(size: 22))
+                    .foregroundStyle(storageMounted ? Color.green : Color.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Phone storage").font(.headline)
+                    Text(storageMounted
+                         ? (storageVolumes.isEmpty ? "Mounting…" : "In the Finder sidebar")
+                         : "Mounted in the Finder sidebar when on")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                Button {
+                    Task { await refreshStorage() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.borderless)
+                .disabled(storageBusy)
+                Button {
+                    toggleStorage()
+                } label: {
+                    Label(storageMounted ? "Unmount" : "Mount",
+                          systemImage: storageMounted ? "eject" : "arrow.down.circle")
+                }
+                .buttonStyle(.bordered)
+                .disabled(storageBusy || (!storageMounted && !connected))
+            }
+
+            if !storageAvailable {
+                Label("The smartconnect-files helper was not found — reinstall the app to mount the phone's storage.",
+                      systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            ForEach(storageVolumes, id: \.self) { volume in
+                PhoneStorageVolumeRow(root: volume) {
+                    _browseVolume.wrappedValue = PhoneVolume(root: volume)
+                }
+            }
+            if storageMounted && storageVolumes.isEmpty {
+                Text("The volumes are still appearing — the mount may be starting.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if !storageMessage.isEmpty {
+                Text(storageMessage).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 16, style: .continuous)
+            .fill(Color.primary.opacity(0.04)))
+    }
+
+    @MainActor
+    private func refreshStorage() async {
+        let reply = await daemon.request("files_status")
+        if reply["mounted"] as? Bool != nil { _storage.wrappedValue = reply }
+    }
+
+    private func toggleStorage() {
+        let command = storageMounted ? "files_unmount" : "files_mount"
+        _storageBusy.wrappedValue = true
+        Task { @MainActor in
+            let reply = await daemon.request(command)
+            if let message = reply["message"] as? String, !message.isEmpty {
+                _storageMessage.wrappedValue = message
+            }
+            if reply["mounted"] as? Bool != nil { _storage.wrappedValue = reply }
+            _storageBusy.wrappedValue = false
         }
     }
 
@@ -4904,6 +5133,720 @@ private struct SendFilesHomeView: View {
     }
 }
 
+/// A mounted phone volume (`/Volumes/<name>`), offered in the Send files pane: browse it in a
+/// gallery-like window, or reveal the exact same volume in Finder.
+private struct PhoneStorageVolumeRow: View {
+    let root: String
+    let onBrowse: () -> Void
+
+    private var name: String { (root as NSString).lastPathComponent }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "internaldrive").foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(name).font(.callout.weight(.medium)).lineLimit(1)
+                Text(root).font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+            }
+            Spacer(minLength: 8)
+            Button { onBrowse() } label: { Label("Browse", systemImage: "photo.on.rectangle") }
+                .controlSize(.small)
+            Button("Reveal in Finder") {
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: root)])
+            }
+            .controlSize(.small)
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
+            .fill(Color.primary.opacity(0.03)))
+    }
+}
+
+/// Identifies a mounted volume for the browse sheet (`.sheet(item:)`).
+private struct PhoneVolume: Identifiable {
+    let root: String
+    var id: String { root }
+}
+
+/// One entry inside a mounted phone volume, read through the Finder-visible macFUSE mount.
+struct BrowserEntry: Identifiable, Sendable {
+    let url: URL
+    let name: String
+    let isDir: Bool
+    let size: Int64
+    var id: String { url.path }
+}
+
+/// The outcome of reading one folder of a mounted phone volume off the main thread.
+private struct BrowserLoad: Sendable {
+    let entries: [BrowserEntry]
+    let error: String?
+}
+
+/// Reads one folder of a mounted phone volume through the Finder-visible macFUSE mount. A single
+/// batched `contentsOfDirectory` with pre-fetched resource values is far faster than `fileExists`
+/// plus `attributesOfItem` per entry, which is what makes the Finder sidebar crawl on these
+/// network mounts — the in-app grid reads the very same volume, just without that overhead.
+private func readBrowserEntries(at path: String) -> BrowserLoad {
+    let manager = FileManager.default
+    let keys: [URLResourceKey] = [.isDirectoryKey, .fileSizeKey]
+    do {
+        let urls = try manager.contentsOfDirectory(at: URL(fileURLWithPath: path),
+                                                   includingPropertiesForKeys: keys,
+                                                   options: [.skipsHiddenFiles])
+        var list: [BrowserEntry] = []
+        list.reserveCapacity(urls.count)
+        let keySet = Set(keys)
+        for url in urls {
+            let values = try? url.resourceValues(forKeys: keySet)
+            list.append(BrowserEntry(url: url,
+                                     name: url.lastPathComponent,
+                                     isDir: values?.isDirectory ?? false,
+                                     size: Int64(values?.fileSize ?? 0)))
+        }
+        list.sort {
+            $0.isDir == $1.isDir
+                ? $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+                : $0.isDir
+        }
+        return BrowserLoad(entries: list, error: nil)
+    } catch {
+        return BrowserLoad(entries: [], error: error.localizedDescription)
+    }
+}
+
+/// Mirrors the daemon's phone-storage mount state (`files_status`) and reads the mounted macFUSE
+/// volumes directly, so the Home "Files" tile and its pane can show the phone's folders and files
+/// as a gallery without waiting on the Finder sidebar. The daemon still owns the mount itself
+/// (`src/files_mount.rs`); this store only reflects it and loads a small preview.
+@MainActor
+final class PhoneStorageStore: ObservableObject {
+    static let shared = PhoneStorageStore()
+
+    @Published private(set) var mounted = false
+    @Published private(set) var available = true
+    @Published private(set) var volumes: [String] = []
+    /// A few leading entries of the first mounted volume, for the tile's gallery preview.
+    @Published private(set) var previewEntries: [BrowserEntry] = []
+    /// Set when a volume is listed as mounted but cannot actually be read — e.g. a macFUSE volume
+    /// whose file system extension is not enabled, which shows in Finder yet returns ENXIO.
+    @Published private(set) var readError: String?
+    @Published private(set) var busy = false
+    @Published var message = ""
+
+    private var refreshing = false
+    private var previewedVolume = ""
+    private var previewLoading = false
+
+    private var daemon: DaemonClient { .shared }
+
+    private init() {
+        // Show the last phone-storage preview instantly; a fresh read replaces it once the
+        // macFUSE volume is readable again (which can lag a reconnect by a moment).
+        if let data = try? Data(contentsOf: Paths.filesPreviewCache),
+           let raw = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+            previewEntries = raw.compactMap { entry in
+                guard let path = entry["path"] as? String, !path.isEmpty else { return nil }
+                let url = URL(fileURLWithPath: path)
+                return BrowserEntry(url: url,
+                                    name: entry["name"] as? String ?? url.lastPathComponent,
+                                    isDir: entry["isDir"] as? Bool ?? false,
+                                    size: Int64((entry["size"] as? NSNumber)?.int64Value ?? 0))
+            }
+        }
+    }
+
+    /// Poll the mount state and refresh the tile preview. Safe to call repeatedly.
+    func refresh() async {
+        guard !refreshing else { return }
+        refreshing = true
+        defer { refreshing = false }
+        let reply = await daemon.request("files_status")
+        guard reply["mounted"] as? Bool != nil else { return }
+        mounted = reply["mounted"] as? Bool ?? false
+        available = reply["available"] as? Bool ?? true
+        volumes = (reply["volumes"] as? [String]) ?? []
+        await refreshPreview()
+    }
+
+    /// Mount or unmount the phone's storage (the pane's Mount/Unmount button).
+    func toggle() async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        let reply = await daemon.request(mounted ? "files_unmount" : "files_mount")
+        if let text = reply["message"] as? String, !text.isEmpty { message = text }
+        if reply["mounted"] as? Bool != nil {
+            mounted = reply["mounted"] as? Bool ?? mounted
+            available = reply["available"] as? Bool ?? available
+            volumes = (reply["volumes"] as? [String]) ?? volumes
+        }
+        await refresh()
+    }
+
+    /// Load a few entries of the first volume for the tile mosaic, once per volume. While a volume
+    /// still cannot be read the hint is surfaced instead (so a broken mount is explained, not
+    /// silently blank), and the read is retried on the next poll so a becoming-ready mount is
+    /// picked up. A guard keeps a slow read from piling up behind the poll loop.
+    private func refreshPreview() async {
+        guard mounted, let root = volumes.first else {
+            // Keep the cached preview on screen while the volume is down or re-mounting; the
+            // next successful read replaces it.
+            previewedVolume = ""
+            readError = nil
+            return
+        }
+        guard root != previewedVolume, !previewLoading else { return }
+        previewLoading = true
+        defer { previewLoading = false }
+        let result = await Task.detached(priority: .utility) { readBrowserEntries(at: root) }.value
+        if let error = result.error {
+            readError = Self.unreadableHint(for: error, path: root)
+            return
+        }
+        previewedVolume = root
+        readError = nil
+        previewEntries = Array(result.entries.prefix(4))
+        Self.saveCache(previewEntries)
+    }
+
+    /// Persists the tile's preview entries so the next launch has something to show immediately.
+    private static func saveCache(_ entries: [BrowserEntry]) {
+        let rows: [[String: Any]] = entries.map {
+            ["path": $0.url.path, "name": $0.name, "isDir": $0.isDir, "size": $0.size]
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: rows) else { return }
+        try? FileManager.default.createDirectory(at: Paths.cache, withIntermediateDirectories: true)
+        try? data.write(to: Paths.filesPreviewCache, options: .atomic)
+    }
+
+    /// Turn a raw POSIX read failure on a mounted volume into something the user can act on. A
+    /// macFUSE volume that is listed but returns "Device not configured" (ENXIO) is either a stale
+    /// mount (the daemon self-heals it) or the macFUSE file system extension not being enabled.
+    private static func unreadableHint(for error: String, path: String) -> String {
+        let lower = error.lowercased()
+        if lower.contains("not configured") || lower.contains("no such device") {
+            return "\(path) is listed as mounted but can't be read (\(error)). The daemon will try to "
+                + "remount it; if it persists, enable macFUSE's file system extension in System "
+                + "Settings → General → Login Items & Extensions → File System Extensions, then "
+                + "Unmount and Mount again."
+        }
+        return "Can't read \(path): \(error)"
+    }
+}
+
+/// QuickLook thumbnails for the browser grid, cached so scrolling does not regenerate them.
+@MainActor
+private enum BrowserThumbnails {
+    private static let cache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 500
+        return cache
+    }()
+
+    static func thumbnail(for url: URL, size: CGFloat) async -> NSImage? {
+        if let hit = cache.object(forKey: url.path as NSString) { return hit }
+        let scale = NSScreen.main?.backingScaleFactor ?? 2
+        let request = QLThumbnailGenerator.Request(fileAt: url,
+                                                   size: CGSize(width: size, height: size),
+                                                   scale: scale,
+                                                   representationTypes: .all)
+        let image: NSImage? = await withCheckedContinuation { continuation in
+            QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { representation, _ in
+                continuation.resume(returning: representation?.nsImage)
+            }
+        }
+        if let image { cache.setObject(image, forKey: url.path as NSString) }
+        return image
+    }
+}
+
+/// One tile in the browser grid: a QuickLook thumbnail for files, a folder glyph for directories.
+private struct BrowserCell: View {
+    let entry: BrowserEntry
+    fileprivate var _image: State<NSImage?> = State(initialValue: nil)
+
+    var body: some View {
+        VStack(spacing: 6) {
+            ZStack {
+                Color.secondary.opacity(0.10)
+                if entry.isDir {
+                    Image(systemName: "folder.fill")
+                        .font(.system(size: 40))
+                        .foregroundStyle(Color.accentColor)
+                } else if let image = _image.wrappedValue {
+                    Image(nsImage: image)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .padding(4)
+                } else {
+                    Image(systemName: "doc")
+                        .font(.system(size: 32))
+                        .foregroundStyle(.secondary.opacity(0.7))
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 96)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            Text(entry.name)
+                .font(.caption)
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity)
+            Text(entry.isDir ? " " : ByteCountFormatter.string(fromByteCount: entry.size, countStyle: .file))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .contentShape(Rectangle())
+        .help(entry.name)
+        .task(id: entry.url) {
+            guard !entry.isDir else { return }
+            _image.wrappedValue = await BrowserThumbnails.thumbnail(for: entry.url, size: 160)
+        }
+    }
+}
+
+/// Compact square cell for the Files tile's gallery preview: a QuickLook thumbnail for files, a
+/// folder glyph for directories. Fills whatever frame the preview mosaic gives it.
+private struct PhoneFileMosaicCell: View {
+    let entry: BrowserEntry
+    fileprivate var _image: State<NSImage?> = State(initialValue: nil)
+
+    var body: some View {
+        ZStack {
+            Color.primary.opacity(0.06)
+            if entry.isDir {
+                Image(systemName: "folder.fill")
+                    .font(.system(size: 22))
+                    .foregroundStyle(HomeTile.files.tint.opacity(0.9))
+            } else if let image = _image.wrappedValue {
+                Image(nsImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+            } else {
+                Image(systemName: "doc")
+                    .font(.system(size: 18))
+                    .foregroundStyle(.secondary.opacity(0.7))
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .help(entry.name)
+        .task(id: entry.url) {
+            guard !entry.isDir else { return }
+            _image.wrappedValue = await BrowserThumbnails.thumbnail(for: entry.url, size: 120)
+        }
+    }
+}
+
+/// Inline QuickLook preview for a single file of the mounted phone volume.
+private struct QuickLookFileView: NSViewRepresentable {
+    let url: URL
+
+    func makeNSView(context: Context) -> QLPreviewView {
+        let view = QLPreviewView(frame: .zero, style: .normal) ?? QLPreviewView(frame: .zero)!
+        view.autostarts = true
+        view.previewItem = url as NSURL
+        return view
+    }
+
+    func updateNSView(_ view: QLPreviewView, context: Context) {
+        view.previewItem = url as NSURL
+    }
+}
+
+/// Full-window preview of one file, backed by QuickLook so images, videos, PDFs and text all work.
+private struct BrowserPreviewSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let entry: BrowserEntry
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: entry.isDir ? "folder" : "doc").foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(entry.name).font(.headline).lineLimit(1).truncationMode(.middle)
+                    Text(ByteCountFormatter.string(fromByteCount: entry.size, countStyle: .file))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    NSWorkspace.shared.open(entry.url)
+                } label: { Label("Open", systemImage: "arrow.up.forward.app") }
+                    .controlSize(.small)
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+            .padding(12)
+            Divider()
+            QuickLookFileView(url: entry.url)
+                .frame(minWidth: 640, minHeight: 460)
+        }
+        .frame(minWidth: 640, minHeight: 520)
+    }
+}
+
+/// Browses a mounted phone volume in-app like the gallery: a thumbnail grid you can view
+/// directly, drag files out to Finder, and drop files in from Finder to copy onto the phone.
+/// Used both inline on the Home "Files" tile and inside a sheet from the Send files pane.
+private struct PhoneFilesBrowser: View {
+    @Environment(\.dismiss) private var dismiss
+    let volumeRoot: String
+    var showsDone: Bool = false
+    fileprivate var _path: State<String>
+    fileprivate var _entries: State<[BrowserEntry]> = State(initialValue: [])
+    fileprivate var _loading: State<Bool> = State(initialValue: false)
+    fileprivate var _error: State<String> = State(initialValue: "")
+    fileprivate var _targeted: State<Bool> = State(initialValue: false)
+    fileprivate var _busy: State<Bool> = State(initialValue: false)
+    fileprivate var _status: State<String> = State(initialValue: "")
+    fileprivate var _preview: State<BrowserEntry?> = State(initialValue: nil)
+
+    init(volumeRoot: String, showsDone: Bool = false) {
+        self.volumeRoot = volumeRoot
+        self.showsDone = showsDone
+        _path = State(initialValue: volumeRoot)
+    }
+
+    private var volumeName: String { (volumeRoot as NSString).lastPathComponent }
+
+    /// Clickable trail from the volume root down to the folder being shown.
+    private var crumbs: [(name: String, path: String)] {
+        var result: [(name: String, path: String)] = [(volumeName, volumeRoot)]
+        let current = _path.wrappedValue
+        guard current != volumeRoot, current.hasPrefix(volumeRoot) else { return result }
+        let relative = current.dropFirst(volumeRoot.count)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !relative.isEmpty else { return result }
+        var accumulated = volumeRoot
+        for part in relative.split(separator: "/") {
+            accumulated = (accumulated as NSString).appendingPathComponent(String(part))
+            result.append((String(part), accumulated))
+        }
+        return result
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            Divider()
+            content
+        }
+        .task(id: _path.wrappedValue) { await load() }
+        .sheet(item: _preview.projectedValue) { entry in
+            BrowserPreviewSheet(entry: entry)
+        }
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Image(systemName: "internaldrive").foregroundStyle(.secondary)
+                Text(volumeName).font(.headline).lineLimit(1)
+                Spacer()
+                if _busy.wrappedValue {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("Copying…").font(.caption).foregroundStyle(.secondary)
+                    }
+                } else if _loading.wrappedValue {
+                    ProgressView().controlSize(.small)
+                }
+                Button { Task { await load() } } label: { Image(systemName: "arrow.clockwise") }
+                    .buttonStyle(.borderless)
+                    .help("Reload this folder")
+                Button {
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: _path.wrappedValue)])
+                } label: { Label("Reveal in Finder", systemImage: "arrow.up.forward.app") }
+                    .controlSize(.small)
+                if showsDone {
+                    Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+                }
+            }
+            HStack(spacing: 4) {
+                Button { _path.wrappedValue = volumeRoot } label: { Image(systemName: "house") }
+                    .buttonStyle(.borderless)
+                    .disabled(_path.wrappedValue == volumeRoot)
+                ForEach(crumbs.indices, id: \.self) { index in
+                    if index > 0 {
+                        Image(systemName: "chevron.right")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                    Button {
+                        _path.wrappedValue = crumbs[index].path
+                    } label: {
+                        Text(crumbs[index].name).font(.caption).lineLimit(1)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(index == crumbs.count - 1 ? Color.primary : Color.accentColor)
+                }
+                Spacer(minLength: 8)
+                if !_status.wrappedValue.isEmpty {
+                    Text(_status.wrappedValue).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+        }
+        .padding(12)
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        ZStack {
+            if !_error.wrappedValue.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.system(size: 30))
+                        .foregroundStyle(.orange)
+                    Text(_error.wrappedValue)
+                        .font(.callout)
+                        .multilineTextAlignment(.center)
+                        .foregroundStyle(.secondary)
+                    Button("Try again") { Task { await load() } }
+                }
+                .padding(30)
+            } else if _entries.wrappedValue.isEmpty && !_loading.wrappedValue {
+                VStack(spacing: 10) {
+                    Image(systemName: "folder")
+                        .font(.system(size: 34))
+                        .foregroundStyle(.secondary.opacity(0.7))
+                    Text("This folder is empty").font(.callout).foregroundStyle(.secondary)
+                    Text("Drop files here from Finder to copy them onto the phone.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            } else {
+                grid
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(_targeted.wrappedValue ? Color.accentColor.opacity(0.08) : Color.clear)
+        .overlay {
+            if _targeted.wrappedValue {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [7, 5]))
+                    .padding(8)
+            }
+        }
+        .onDrop(of: [UTType.fileURL], isTargeted: _targeted.projectedValue) { providers in
+            importDrop(providers)
+        }
+    }
+
+    private var grid: some View {
+        ScrollView {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 132, maximum: 184), spacing: 12)], spacing: 12) {
+                ForEach(_entries.wrappedValue) { entry in
+                    BrowserCell(entry: entry)
+                        .onTapGesture(count: 2) { open(entry) }
+                        .onTapGesture { open(entry) }
+                        .onDrag { NSItemProvider(contentsOf: entry.url) ?? NSItemProvider() }
+                        .contextMenu {
+                            Button("Open") { open(entry) }
+                            if !entry.isDir {
+                                Button("Preview") { _preview.wrappedValue = entry }
+                            }
+                            Button("Reveal in Finder") {
+                                NSWorkspace.shared.activateFileViewerSelecting([entry.url])
+                            }
+                        }
+                }
+            }
+            .padding(14)
+        }
+    }
+
+    private func open(_ entry: BrowserEntry) {
+        if entry.isDir {
+            _path.wrappedValue = entry.url.path
+        } else {
+            _preview.wrappedValue = entry
+        }
+    }
+
+    @MainActor
+    private func load() async {
+        _loading.wrappedValue = true
+        _error.wrappedValue = ""
+        let target = _path.wrappedValue
+        let result = await Task.detached(priority: .userInitiated) { readBrowserEntries(at: target) }.value
+        _entries.wrappedValue = result.entries
+        _error.wrappedValue = result.error ?? ""
+        _loading.wrappedValue = false
+    }
+
+    private func importDrop(_ providers: [NSItemProvider]) -> Bool {
+        let target = _path.wrappedValue
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var urls: [URL] = []
+        for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+            group.enter()
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                var url: URL?
+                if let data = item as? Data {
+                    url = URL(dataRepresentation: data, relativeTo: nil)
+                } else if let u = item as? URL {
+                    url = u
+                }
+                if let url, url.isFileURL {
+                    lock.lock(); urls.append(url); lock.unlock()
+                }
+                group.leave()
+            }
+        }
+        group.notify(queue: .main) {
+            guard !urls.isEmpty else { return }
+            copyInto(urls, target: target)
+        }
+        return true
+    }
+
+    private func copyInto(_ urls: [URL], target: String) {
+        _busy.wrappedValue = true
+        _status.wrappedValue = "Copying \(urls.count) item\(urls.count == 1 ? "" : "s")…"
+        Task {
+            let summary = await Task.detached(priority: .userInitiated) { () -> String in
+                let manager = FileManager.default
+                let destination = URL(fileURLWithPath: target)
+                var copied = 0
+                var failed = 0
+                for url in urls {
+                    var destinationURL = destination.appendingPathComponent(url.lastPathComponent)
+                    var suffix = 2
+                    while manager.fileExists(atPath: destinationURL.path) {
+                        let base = url.deletingPathExtension().lastPathComponent
+                        let ext = url.pathExtension
+                        let name = ext.isEmpty ? "\(base) \(suffix)" : "\(base) \(suffix).\(ext)"
+                        destinationURL = destination.appendingPathComponent(name)
+                        suffix += 1
+                    }
+                    do {
+                        try manager.copyItem(at: url, to: destinationURL)
+                        copied += 1
+                    } catch {
+                        failed += 1
+                    }
+                }
+                if copied == 0 { return "Could not copy the dropped items onto the phone." }
+                return failed == 0
+                    ? "Copied \(copied) item\(copied == 1 ? "" : "s") to the phone."
+                    : "Copied \(copied); \(failed) failed."
+            }.value
+            _status.wrappedValue = summary
+            _busy.wrappedValue = false
+            await load()
+        }
+    }
+}
+
+/// The Files expanded view: the phone's macFUSE volumes with an inline gallery-style browser.
+/// The daemon supervises the mount (so the volumes appear in the Finder sidebar on their own);
+/// this pane reflects that state, drives Mount/Unmount, and browses the same volumes here —
+/// reading the mount directly instead of going through the slower Finder sidebar.
+private struct PhoneFilesPane: View {
+    fileprivate var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
+    private var daemon: DaemonClient { _daemon.wrappedValue }
+    fileprivate var _storage: ObservedObject<PhoneStorageStore> = ObservedObject(wrappedValue: PhoneStorageStore.shared)
+    private var storage: PhoneStorageStore { _storage.wrappedValue }
+    fileprivate var _selected: State<String?> = State(initialValue: nil)
+
+    private var connected: Bool { daemon.status?.connected == true }
+
+    private var currentVolume: String? {
+        if let selected = _selected.wrappedValue, storage.volumes.contains(selected) { return selected }
+        return storage.volumes.first
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            header
+            Group {
+                if !connected {
+                    notice("Connect your phone to browse its files and folders.",
+                           systemImage: "wifi.exclamationmark")
+                } else if !storage.available {
+                    notice("The smartconnect-files helper was not found — reinstall the app to mount the phone's storage.",
+                           systemImage: "exclamationmark.triangle")
+                } else if !storage.mounted {
+                    notice("The phone's storage is not mounted. Mount it to browse it here and in the Finder sidebar.",
+                           systemImage: "externaldrive")
+                } else if let error = storage.readError {
+                    notice(error, systemImage: "exclamationmark.triangle")
+                } else if storage.volumes.isEmpty {
+                    notice("The volumes are still appearing — the mount may be starting.",
+                           systemImage: "hourglass")
+                } else if let volume = currentVolume {
+                    VStack(spacing: 8) {
+                        if storage.volumes.count > 1 { volumePicker }
+                        PhoneFilesBrowser(volumeRoot: volume, showsDone: false)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        }
+        .task { await storage.refresh() }
+    }
+
+    private var header: some View {
+        HStack(spacing: 12) {
+            Image(systemName: storage.mounted ? "externaldrive.fill.badge.checkmark" : "externaldrive")
+                .font(.system(size: 22))
+                .foregroundStyle(storage.mounted ? Color.green : Color.secondary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Phone storage").font(.headline)
+                Text(statusText).font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 8)
+            if storage.busy {
+                ProgressView().controlSize(.small)
+            }
+            Button { Task { await storage.refresh() } } label: { Image(systemName: "arrow.clockwise") }
+                .buttonStyle(.borderless)
+                .help("Refresh the mount status")
+            Button { Task { await storage.toggle() } } label: {
+                Label(storage.mounted ? "Unmount" : "Mount",
+                      systemImage: storage.mounted ? "eject" : "arrow.down.circle")
+            }
+            .buttonStyle(.bordered)
+            .disabled(storage.busy || (!storage.mounted && !connected))
+        }
+    }
+
+    private var statusText: String {
+        if !connected { return "Connect your phone to mount its storage" }
+        if !storage.mounted { return "Mounted in the Finder sidebar when on" }
+        return storage.volumes.isEmpty ? "Mounting…" : "In the Finder sidebar"
+    }
+
+    private var volumePicker: some View {
+        Picker("Volume", selection: Binding(
+            get: { currentVolume ?? "" },
+            set: { _selected.wrappedValue = $0 }
+        )) {
+            ForEach(storage.volumes, id: \.self) { volume in
+                Text((volume as NSString).lastPathComponent).tag(volume)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+    }
+
+    private func notice(_ text: String, systemImage: String) -> some View {
+        VStack(spacing: 10) {
+            Image(systemName: systemImage)
+                .font(.system(size: 30))
+                .foregroundStyle(.secondary)
+            Text(text)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(30)
+    }
+}
+
 struct MainWindow: View {
     var body: some View {
         // Single-screen layout: the glass bento Home fills the window; its header and panes carry
@@ -4915,11 +5858,11 @@ struct MainWindow: View {
 }
 
 struct StreamsContent: View {
-    private var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
+    fileprivate var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
     private var daemon: DaemonClient { _daemon.wrappedValue }
-    private var _host: ObservedObject<StreamHost> = ObservedObject(wrappedValue: StreamHost.shared)
+    fileprivate var _host: ObservedObject<StreamHost> = ObservedObject(wrappedValue: StreamHost.shared)
     private var host: StreamHost { _host.wrappedValue }
-    private var _search: State<String> = State(initialValue: "")
+    fileprivate var _search: State<String> = State(initialValue: "")
     private var search: String { _search.wrappedValue }
 
     private var filtered: [StreamHost.StreamApp] {
@@ -4984,11 +5927,11 @@ struct StreamsContent: View {
 }
 
 struct PhoneView: View {
-    private var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
+    fileprivate var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
     private var daemon: DaemonClient { _daemon.wrappedValue }
-    private var _host: ObservedObject<StreamHost> = ObservedObject(wrappedValue: StreamHost.shared)
+    fileprivate var _host: ObservedObject<StreamHost> = ObservedObject(wrappedValue: StreamHost.shared)
     private var host: StreamHost { _host.wrappedValue }
-    private var _showPairing: State<Bool> = State(initialValue: false)
+    fileprivate var _showPairing: State<Bool> = State(initialValue: false)
 
     var body: some View {
         ScrollView {
@@ -5102,7 +6045,7 @@ struct PhoneView: View {
 /// it under the runtime dir and publishes the path as `wallpaper` in the status), a live clock and
 /// the battery/Wi-Fi/unread bits the daemon tracks. Replaces the plain phone logo.
 struct Edge70PhoneView: View {
-    private var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
+    fileprivate var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
     private var daemon: DaemonClient { _daemon.wrappedValue }
 
     /// The edge 70's screen is 1220 x 2712 px (the mirror's native capture); the card keeps that
@@ -5249,7 +6192,7 @@ struct InfoTile: View {
 
 struct PairingView: View {
     let payload: String?
-    private var _dismiss = Environment(\.dismiss)
+    var _dismiss = Environment(\.dismiss)
 
     var body: some View {
         VStack(spacing: 14) {
@@ -5296,24 +6239,24 @@ enum QRCode {
 
 struct NotificationsView: View {
     let embedded: Bool
-    private var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
+    fileprivate var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
     private var daemon: DaemonClient { _daemon.wrappedValue }
 
     init(embedded: Bool = false) {
         self.embedded = embedded
     }
-    private var _replying: State<PhoneNotification?> = State(initialValue: nil)
+    fileprivate var _replying: State<PhoneNotification?> = State(initialValue: nil)
     private var replying: PhoneNotification? {
         get { _replying.wrappedValue }
         nonmutating set { _replying.wrappedValue = newValue }
     }
-    private var _replyText: State<String> = State(initialValue: "")
+    fileprivate var _replyText: State<String> = State(initialValue: "")
     private var replyText: String {
         get { _replyText.wrappedValue }
         nonmutating set { _replyText.wrappedValue = newValue }
     }
     /// Keys whose "Copy OTP" pill just showed "Copied"; reset after 1.5 s (Messages-page style).
-    private var _copied: State<Set<String>> = State(initialValue: [])
+    fileprivate var _copied: State<Set<String>> = State(initialValue: [])
     private var copied: Set<String> { _copied.wrappedValue }
 
     var body: some View {
@@ -5730,27 +6673,27 @@ struct SMSMsg: Hashable {
 /// included; media parts are not shown yet.
 struct MessagesView: View {
     let embedded: Bool
-    private var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
+    fileprivate var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
     private var daemon: DaemonClient { _daemon.wrappedValue }
 
     init(embedded: Bool = false) {
         self.embedded = embedded
     }
 
-    private var _threads: State<[[String: Any]]> = State(initialValue: [])
+    fileprivate var _threads: State<[[String: Any]]> = State(initialValue: [])
     private var threads: [[String: Any]] { _threads.wrappedValue }
-    private var _selected: State<String?> = State(initialValue: nil)
+    fileprivate var _selected: State<String?> = State(initialValue: nil)
     private var selected: String? { _selected.wrappedValue }
-    private var _messages: State<[SMSMsg]> = State(initialValue: [])
+    fileprivate var _messages: State<[SMSMsg]> = State(initialValue: [])
     private var messages: [SMSMsg] { _messages.wrappedValue }
-    private var _draft: State<String> = State(initialValue: "")
+    fileprivate var _draft: State<String> = State(initialValue: "")
     private var draft: String { _draft.wrappedValue }
-    private var _error: State<String?> = State(initialValue: nil)
+    fileprivate var _error: State<String?> = State(initialValue: nil)
     private var error: String? {
         get { _error.wrappedValue }
         nonmutating set { _error.wrappedValue = newValue }
     }
-    private var _copiedId: State<Int?> = State(initialValue: nil)
+    fileprivate var _copiedId: State<Int?> = State(initialValue: nil)
     private var copiedId: Int? { _copiedId.wrappedValue }
 
     private static let dateFmt: DateFormatter = {
@@ -6149,6 +7092,15 @@ final class GalleryStore: ObservableObject {
     private var loaded = false
     private var wantsRefresh = false
 
+    private init() {
+        // Show the last gallery instantly; `loaded` stays false so the next `load` still fetches
+        // the fresh list from the phone and replaces this.
+        if let data = try? Data(contentsOf: Paths.galleryItemsCache),
+           let cached = try? JSONDecoder().decode([GalleryItem].self, from: data) {
+            items = cached
+        }
+    }
+
     func load(refresh: Bool = false, daemonConnected: Bool) {
         if loading {
             if refresh { wantsRefresh = true }
@@ -6175,6 +7127,7 @@ final class GalleryStore: ObservableObject {
                     self.stale = reply["stale"] as? Bool ?? false
                     self.error = self.stale ? (reply["message"] as? String) : nil
                     self.loaded = true
+                    Self.saveCache(decoded)
                     for id in retry { self.requestThumbnail(id) }
                 } else {
                     self.error = "The gallery reply was not readable."
@@ -6241,6 +7194,14 @@ final class GalleryStore: ObservableObject {
         error = nil
         loaded = false
         wantsRefresh = false
+        try? FileManager.default.removeItem(at: Paths.galleryItemsCache)
+    }
+
+    /// Persists the list so the Gallery tile has something to show before the next fetch.
+    private static func saveCache(_ items: [GalleryItem]) {
+        guard let data = try? JSONEncoder().encode(items) else { return }
+        try? FileManager.default.createDirectory(at: Paths.cache, withIntermediateDirectories: true)
+        try? data.write(to: Paths.galleryItemsCache, options: .atomic)
     }
 
     private func requestJSON(_ obj: [String: Any]) async -> [String: Any] {
@@ -6494,31 +7455,31 @@ private struct GalleryCellInteraction: NSViewRepresentable {
 
 struct GalleryView: View {
     let embedded: Bool
-    private var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
+    fileprivate var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
     private var daemon: DaemonClient { _daemon.wrappedValue }
 
     init(embedded: Bool = false) {
         self.embedded = embedded
     }
-    private var _store: ObservedObject<GalleryStore> = ObservedObject(wrappedValue: GalleryStore.shared)
+    fileprivate var _store: ObservedObject<GalleryStore> = ObservedObject(wrappedValue: GalleryStore.shared)
     private var store: GalleryStore { _store.wrappedValue }
-    private var _filter: State<String> = State(initialValue: "all")
+    fileprivate var _filter: State<String> = State(initialValue: "all")
     private var filter: String { _filter.wrappedValue }
-    private var _selected: State<GalleryItem?> = State(initialValue: nil)
+    fileprivate var _selected: State<GalleryItem?> = State(initialValue: nil)
     private var selected: GalleryItem? { _selected.wrappedValue }
-    private var _selection: StateObject<GallerySelectionModel> = StateObject(wrappedValue: GallerySelectionModel())
+    fileprivate var _selection: StateObject<GallerySelectionModel> = StateObject(wrappedValue: GallerySelectionModel())
     private var selection: GallerySelectionModel { _selection.wrappedValue }
-    private var _savingSelection: State<Bool> = State(initialValue: false)
+    fileprivate var _savingSelection: State<Bool> = State(initialValue: false)
     private var savingSelection: Bool {
         get { _savingSelection.wrappedValue }
         nonmutating set { _savingSelection.wrappedValue = newValue }
     }
-    private var _batchStatus: State<String?> = State(initialValue: nil)
+    fileprivate var _batchStatus: State<String?> = State(initialValue: nil)
     private var batchStatus: String? {
         get { _batchStatus.wrappedValue }
         nonmutating set { _batchStatus.wrappedValue = newValue }
     }
-    private var _savedBatchPaths: State<[String]> = State(initialValue: [])
+    fileprivate var _savedBatchPaths: State<[String]> = State(initialValue: [])
     private var savedBatchPaths: [String] {
         get { _savedBatchPaths.wrappedValue }
         nonmutating set { _savedBatchPaths.wrappedValue = newValue }
@@ -6543,110 +7504,10 @@ struct GalleryView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 10) {
-                if !embedded {
-                    Text("Gallery").font(.title2.bold())
-                    if !store.items.isEmpty {
-                        Text("\(store.items.count) items · \(photosCount) photos · \(videosCount) videos")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                }
-                Spacer()
-                if store.stale {
-                    Label("Cached", systemImage: "wifi.slash")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                        .help("Showing the last gallery list; connect the phone to refresh.")
-                }
-                Picker("Filter", selection: _filter.projectedValue) {
-                    Text("All").tag("all")
-                    Text("Photos").tag("photos")
-                    Text("Videos").tag("videos")
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 210)
-                Button {
-                    store.clearPending()
-                    store.load(refresh: true, daemonConnected: connected)
-                } label: {
-                    if store.refreshing {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                }
-                .controlSize(.small)
-                .help("Refresh gallery from phone")
-                .disabled(!connected || store.loading)
-            }
-
+            galleryHeader
             selectionRow
-
-            if !connected {
-                Text(store.items.isEmpty
-                     ? "Connect your phone to browse its photos and videos."
-                     : "Phone disconnected — showing the last gallery list. Cached thumbnails stay available.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            if let error = store.error, !store.items.isEmpty {
-                Text(error).font(.caption).foregroundStyle(.orange).lineLimit(2)
-            }
-
-            ZStack {
-                if store.loading && store.items.isEmpty {
-                    VStack(spacing: 10) {
-                        ProgressView()
-                        Text("Loading gallery from phone…").font(.callout).foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if filtered.isEmpty {
-                    VStack(spacing: 10) {
-                        Image(systemName: filter == "videos" ? "video.slash" : "photo.on.rectangle")
-                            .font(.system(size: 34))
-                            .foregroundStyle(.secondary.opacity(0.7))
-                        Text(emptyMessage)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                        if connected {
-                            Button("Refresh") {
-                                store.clearPending()
-                                store.load(refresh: true, daemonConnected: connected)
-                            }
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    ScrollView {
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 128, maximum: 176), spacing: 10)], spacing: 10) {
-                            ForEach(filtered) { item in
-                                let isSelected = selection.ids.contains(item.id)
-                                GalleryCell(item: item,
-                                            thumbPath: store.thumbPaths[item.id],
-                                            failed: store.thumbFailed.contains(item.id),
-                                            isSelected: isSelected)
-                                    .overlay(GalleryCellInteraction(
-                                        item: item,
-                                        isSelected: isSelected,
-                                        thumbPath: store.thumbPaths[item.id],
-                                        onClick: { id, mods, count in
-                                            handleCellClick(id, mods, count)
-                                        },
-                                        onDoubleClick: { id in openPreview(id) },
-                                        onCollapse: { id in collapseSelection(to: id) },
-                                        dragItems: { id in dragItems(for: id) }))
-                                    .onAppear { store.requestThumbnail(item.id) }
-                            }
-                        }
-                        .padding(.bottom, 12)
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            galleryNotices
+            galleryContent
         }
         .padding(14)
         .onAppear {
@@ -6679,6 +7540,138 @@ struct GalleryView: View {
             GalleryPreviewView(item: item, thumbPath: store.thumbPaths[item.id])
                 .environmentObject(daemon)
         }
+    }
+
+    @ViewBuilder
+    private var galleryHeader: some View {
+        HStack(alignment: .center, spacing: 10) {
+            if !embedded {
+                Text("Gallery").font(.title2.bold())
+                if !store.items.isEmpty {
+                    Text("\(store.items.count) items · \(photosCount) photos · \(videosCount) videos")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer()
+            if store.stale {
+                Label("Cached", systemImage: "wifi.slash")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .help("Showing the last gallery list; connect the phone to refresh.")
+            }
+            Picker("Filter", selection: _filter.projectedValue) {
+                Text("All").tag("all")
+                Text("Photos").tag("photos")
+                Text("Videos").tag("videos")
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 210)
+            Button {
+                store.clearPending()
+                store.load(refresh: true, daemonConnected: connected)
+            } label: {
+                if store.refreshing {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: "arrow.clockwise")
+                }
+            }
+            .controlSize(.small)
+            .help("Refresh gallery from phone")
+            .disabled(!connected || store.loading)
+        }
+    }
+
+    @ViewBuilder
+    private var galleryNotices: some View {
+        if !connected {
+            Text(store.items.isEmpty
+                 ? "Connect your phone to browse its photos and videos."
+                 : "Phone disconnected — showing the last gallery list. Cached thumbnails stay available.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        if let error = store.error, !store.items.isEmpty {
+            Text(error).font(.caption).foregroundStyle(.orange).lineLimit(2)
+        }
+    }
+
+    @ViewBuilder
+    private var galleryContent: some View {
+        ZStack {
+            if store.loading && store.items.isEmpty {
+                galleryLoading
+            } else if filtered.isEmpty {
+                galleryEmptyState
+            } else {
+                galleryGrid
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder
+    private var galleryLoading: some View {
+        VStack(spacing: 10) {
+            ProgressView()
+            Text("Loading gallery from phone…").font(.callout).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder
+    private var galleryEmptyState: some View {
+        VStack(spacing: 10) {
+            Image(systemName: filter == "videos" ? "video.slash" : "photo.on.rectangle")
+                .font(.system(size: 34))
+                .foregroundStyle(.secondary.opacity(0.7))
+            Text(emptyMessage)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            if connected {
+                Button("Refresh") {
+                    store.clearPending()
+                    store.load(refresh: true, daemonConnected: connected)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder
+    private var galleryGrid: some View {
+        ScrollView {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 128, maximum: 176), spacing: 10)], spacing: 10) {
+                ForEach(filtered) { item in
+                    galleryCell(item)
+                }
+            }
+            .padding(.bottom, 12)
+        }
+    }
+
+    @ViewBuilder
+    private func galleryCell(_ item: GalleryItem) -> some View {
+        let isSelected = selection.ids.contains(item.id)
+        GalleryCell(item: item,
+                    thumbPath: store.thumbPaths[item.id],
+                    failed: store.thumbFailed.contains(item.id),
+                    isSelected: isSelected)
+            .overlay(GalleryCellInteraction(
+                item: item,
+                isSelected: isSelected,
+                thumbPath: store.thumbPaths[item.id],
+                onClick: { id, mods, count in
+                    handleCellClick(id, mods, count)
+                },
+                onDoubleClick: { id in openPreview(id) },
+                onCollapse: { id in collapseSelection(to: id) },
+                dragItems: { id in dragItems(for: id) }))
+            .onAppear { store.requestThumbnail(item.id) }
     }
 
     @ViewBuilder
@@ -6828,7 +7821,7 @@ private struct GalleryCell: View {
     let thumbPath: String?
     let failed: Bool
     let isSelected: Bool
-    private var _image: State<NSImage?> = State(initialValue: nil)
+    fileprivate var _image: State<NSImage?> = State(initialValue: nil)
     private var image: NSImage? { _image.wrappedValue }
 
     var body: some View {
@@ -6907,41 +7900,41 @@ private struct GalleryCell: View {
 private struct GalleryPreviewView: View {
     let item: GalleryItem
     let thumbPath: String?
-    private var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
+    fileprivate var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
     private var daemon: DaemonClient { _daemon.wrappedValue }
-    private var _dismiss = Environment(\.dismiss)
+    fileprivate var _dismiss = Environment(\.dismiss)
 
-    private var _image: State<NSImage?> = State(initialValue: nil)
+    fileprivate var _image: State<NSImage?> = State(initialValue: nil)
     private var image: NSImage? {
         get { _image.wrappedValue }
         nonmutating set { _image.wrappedValue = newValue }
     }
-    private var _fullPath: State<String?> = State(initialValue: nil)
+    fileprivate var _fullPath: State<String?> = State(initialValue: nil)
     private var fullPath: String? {
         get { _fullPath.wrappedValue }
         nonmutating set { _fullPath.wrappedValue = newValue }
     }
-    private var _loading: State<Bool> = State(initialValue: false)
+    fileprivate var _loading: State<Bool> = State(initialValue: false)
     private var loading: Bool {
         get { _loading.wrappedValue }
         nonmutating set { _loading.wrappedValue = newValue }
     }
-    private var _error: State<String?> = State(initialValue: nil)
+    fileprivate var _error: State<String?> = State(initialValue: nil)
     private var error: String? {
         get { _error.wrappedValue }
         nonmutating set { _error.wrappedValue = newValue }
     }
-    private var _saving: State<Bool> = State(initialValue: false)
+    fileprivate var _saving: State<Bool> = State(initialValue: false)
     private var saving: Bool {
         get { _saving.wrappedValue }
         nonmutating set { _saving.wrappedValue = newValue }
     }
-    private var _savedPath: State<String?> = State(initialValue: nil)
+    fileprivate var _savedPath: State<String?> = State(initialValue: nil)
     private var savedPath: String? {
         get { _savedPath.wrappedValue }
         nonmutating set { _savedPath.wrappedValue = newValue }
     }
-    private var _savedError: State<String?> = State(initialValue: nil)
+    fileprivate var _savedError: State<String?> = State(initialValue: nil)
     private var savedError: String? {
         get { _savedError.wrappedValue }
         nonmutating set { _savedError.wrappedValue = newValue }
@@ -7913,18 +8906,18 @@ struct UpdatePromptView: View {
 struct SettingsView: View {
     let embedded: Bool
     @ObservedObject private var updates = UpdateChecker.shared
-    private var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
+    fileprivate var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
     private var daemon: DaemonClient { _daemon.wrappedValue }
 
     init(embedded: Bool = false) {
         self.embedded = embedded
     }
-    private var _launchAtLogin: State<Bool> = State(initialValue: SMAppService.mainApp.status == .enabled)
+    fileprivate var _launchAtLogin: State<Bool> = State(initialValue: SMAppService.mainApp.status == .enabled)
     private var launchAtLogin: Bool {
         get { _launchAtLogin.wrappedValue }
         nonmutating set { _launchAtLogin.wrappedValue = newValue }
     }
-    private var _showInDock: State<Bool> = State(initialValue: UserDefaults.standard.bool(forKey: "showInDock"))
+    fileprivate var _showInDock: State<Bool> = State(initialValue: UserDefaults.standard.bool(forKey: "showInDock"))
     private var showInDock: Bool {
         get { _showInDock.wrappedValue }
         nonmutating set {
@@ -7932,27 +8925,27 @@ struct SettingsView: View {
             UserDefaults.standard.set(newValue, forKey: "showInDock")
         }
     }
-    private var _appearance: State<String> = State(initialValue: AppAppearance.current)
+    fileprivate var _appearance: State<String> = State(initialValue: AppAppearance.current)
     private var appearance: String {
         get { _appearance.wrappedValue }
         nonmutating set { _appearance.wrappedValue = newValue }
     }
-    private var _allTiles: State<Bool> = State(initialValue: UserDefaults.standard.bool(forKey: "allTiles"))
+    fileprivate var _allTiles: State<Bool> = State(initialValue: UserDefaults.standard.bool(forKey: "allTiles"))
     private var allTiles: Bool {
         get { _allTiles.wrappedValue }
         nonmutating set { _allTiles.wrappedValue = newValue }
     }
-    private var _appStreamOrientation: State<String> = State(initialValue: StreamHost.appStreamOrientation)
+    fileprivate var _appStreamOrientation: State<String> = State(initialValue: StreamHost.appStreamOrientation)
     private var appStreamOrientation: String {
         get { _appStreamOrientation.wrappedValue }
         nonmutating set { _appStreamOrientation.wrappedValue = newValue }
     }
-    private var _notificationDelivery: State<String> = State(initialValue: NotificationDelivery.current)
+    fileprivate var _notificationDelivery: State<String> = State(initialValue: NotificationDelivery.current)
     private var notificationDelivery: String {
         get { _notificationDelivery.wrappedValue }
         nonmutating set { _notificationDelivery.wrappedValue = newValue }
     }
-    private var _filesError: State<String?> = State(initialValue: nil)
+    fileprivate var _filesError: State<String?> = State(initialValue: nil)
     private var filesError: String? {
         get { _filesError.wrappedValue }
         nonmutating set { _filesError.wrappedValue = newValue }
@@ -7966,7 +8959,7 @@ struct SettingsView: View {
     private var recentFiles: [ReceivedFile] {
         daemon.status?.recentFiles ?? []
     }
-    private var _error: State<String?> = State(initialValue: nil)
+    fileprivate var _error: State<String?> = State(initialValue: nil)
     private var error: String? {
         get { _error.wrappedValue }
         nonmutating set { _error.wrappedValue = newValue }

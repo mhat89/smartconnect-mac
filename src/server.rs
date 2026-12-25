@@ -70,6 +70,9 @@ pub struct Daemon {
     pub clipboard: Arc<LocalClipboard>,
     /// Phone photo gallery over File Station service 168 (NFSv3 + custom gallery procedures).
     pub gallery: crate::gallery::GalleryHub,
+    /// Supervises the `smartconnect-files` process that keeps the phone's storage in the Finder
+    /// sidebar (a macFUSE mount under `/Volumes`).
+    pub files: std::sync::Arc<crate::files_mount::FilesMount>,
     receive_dir: Mutex<PathBuf>,
     receive_dir_config: PathBuf,
     /// Do Not Disturb: phone notifications are stopped at the phone (svc 25 `cmd 6`).
@@ -147,6 +150,7 @@ impl Daemon {
             ble_address,
             clipboard: LocalClipboard::new(),
             gallery: crate::gallery::GalleryHub::default(),
+            files: std::sync::Arc::new(crate::files_mount::FilesMount::default()),
             receive_dir: Mutex::new(receive_dir),
             receive_dir_config,
             dnd: AtomicBool::new(dnd),
@@ -216,6 +220,11 @@ impl Daemon {
     /// Whether any phone currently holds a control session.
     pub fn is_connected(&self) -> bool {
         self.active_sessions.load(Ordering::SeqCst) > 0
+    }
+
+    /// The phone's display name, used as the base volume name for the Finder mount.
+    pub fn phone_name(&self) -> String {
+        self.status.name().unwrap_or_else(|| "Phone".to_owned())
     }
 
     /// Whether the daemon may reconnect on its own: not connected, and the user didn't disconnect.

@@ -5,6 +5,9 @@
 //! - `connect`    → `{"ok":bool,"message":…}` (dial the phone's `/readyfor/mdns`)
 //! - `disconnect` → `{"ok":bool,"message":…}`
 //! - `pair`       → `{"ok":bool,"message":…,"qr":"<svg path>"}` (fresh invite for a new phone)
+//! - `files_status` / `files_mount` / `files_unmount` → the phone-storage macFUSE mount state
+//!   (volumes under `/Volumes`, shown in the Finder sidebar); `files_mount` mounts, `files_unmount`
+//!   stops the helper (see `files_mount.rs`)
 //! - `{"cmd":"dnd","on":bool}` → asks the phone to stop pushing notifications to this PC (svc 25 `cmd 6`)
 //! - `{"cmd":"send_files","paths":["/abs/path",…]}` → starts a fex server and offers the files on svc 2
 //! - `{"cmd":"watch","services":[…]}` → `{"service":N,"data":…}` per phone frame of those services;
@@ -130,6 +133,12 @@ async fn handle(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                 Ok(qr) => json!({ "ok": true, "message": "scan this QR in Smart Connect", "qr": qr }).to_string(),
                 Err(e) => json!({ "ok": false, "message": format!("{e:#}") }).to_string(),
             },
+            // File Station / macFUSE mounts (see files_mount.rs): the phone's exports mounted
+            // under /Volumes so Finder lists them in the sidebar. The Send files pane polls the
+            // first and drives the other two.
+            "files_status" => daemon.files.status().to_string(),
+            "files_mount" => daemon.files.mount(&daemon.phone_name()).to_string(),
+            "files_unmount" => daemon.files.unmount().to_string(),
             other => json!({ "ok": false, "message": format!("unknown command {other:?}") }).to_string(),
         };
         wr.write_all(format!("{reply}\n").as_bytes()).await?;

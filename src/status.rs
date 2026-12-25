@@ -98,6 +98,11 @@ impl StatusHub {
         self.changes.subscribe()
     }
 
+    /// The phone's display name, once the phone has reported one (svc 25 `cmd 1`).
+    pub fn name(&self) -> Option<String> {
+        self.state.lock().unwrap().name.clone()
+    }
+
     pub fn update(&self, f: impl FnOnce(&mut PhoneStatus)) {
         let json = {
             let mut s = self.state.lock().unwrap();

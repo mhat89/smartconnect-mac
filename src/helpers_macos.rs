@@ -40,6 +40,8 @@ pub const WEBCAM: &str = "smartconnect-webcam";
 #[derive(Default)]
 pub struct Helpers {
     pids: Mutex<Vec<u32>>,
+    /// Kept so `shutdown` can stop the phone-storage supervisor started in `start`.
+    daemon: Mutex<Option<Arc<Daemon>>>,
 }
 
 impl Helpers {
@@ -53,11 +55,18 @@ impl Helpers {
             return;
         }
         info!("helpers: macOS backend (webcam helper on demand; streams are hosted by the app)");
-        tokio::spawn(self.clone().answer_webcam(daemon));
+        tokio::spawn(self.clone().answer_webcam(daemon.clone()));
+        // Keep the phone's storage mounted under /Volumes so Finder lists it in the sidebar: the
+        // supervisor mounts once a session is verified and takes the volumes away when it drops.
+        tokio::spawn(daemon.files.clone().supervise(daemon.clone()));
+        *self.daemon.lock().unwrap() = Some(daemon);
     }
 
     /// SIGTERM every child we started and give them a moment to tell the phone (cmd 2).
     pub async fn shutdown(&self) {
+        if let Some(daemon) = self.daemon.lock().unwrap().take() {
+            daemon.files.stop().await;
+        }
         let pids = std::mem::take(&mut *self.pids.lock().unwrap());
         for &pid in &pids {
             signal(pid, libc::SIGTERM);

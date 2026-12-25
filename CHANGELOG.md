@@ -8,6 +8,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The READM
 
 ## [Unreleased]
 
+### Added
+
+- macOS app: the Home **Files** tile now opens a gallery-style browser for the phone's mounted
+  storage — a thumbnail grid of the folders and files on each macFUSE volume, with breadcrumbs,
+  QuickLook preview, Finder drag-out and drag-in to copy files onto the phone. The tile itself
+  shows a small preview mosaic of the mounted volume, and a shared status store drives the
+  Mount/Unmount controls.
+
 ### Changed
 
 - macOS app: the Home header's **Phone**, **Messages** and **Settings** buttons now use the same

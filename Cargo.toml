@@ -6,7 +6,7 @@ license = "MIT"
 description = "smartconnectd for macOS: unofficial peer for the Motorola Smart Connect phone app (pairing, sessions, notifications, clipboard, SMS, control socket)"
 
 [workspace]
-members = ["fex", "webcam"]
+members = ["fex", "files", "webcam"]
 resolver = "3"
 
 [dependencies]
@@ -50,4 +50,10 @@ name = "smartconnectd"
 path = "src/main.rs"
 
 [profile.dev.package.rsa]
+opt-level = 3
+
+[profile.dev.package.ring]
+opt-level = 3
+
+[profile.dev.package.nfs3_client]
 opt-level = 3

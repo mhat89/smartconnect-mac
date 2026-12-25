@@ -157,6 +157,9 @@ build_arch() {
     echo "==> building smartconnectd for $arch ($triple)"
     cargo build --release --target "$triple" -p smartconnect-mac
 
+    echo "==> building smartconnect-files for $arch ($triple)"
+    cargo build --release --target "$triple" -p smartconnect-files
+
     webcam_bin=0
     if [ "$WEBCAM" = 1 ]; then
         echo "==> building smartconnect-webcam for $arch ($triple)"
@@ -195,6 +198,7 @@ build_arch() {
         "$appex/Contents/MacOS" "$appex/Contents/Resources"
     cp "$app_dir/$APP_NAME" "$app/Contents/MacOS/$APP_NAME"
     cp "target/$triple/release/smartconnectd" "$app/Contents/MacOS/smartconnectd"
+    cp "target/$triple/release/smartconnect-files" "$app/Contents/MacOS/smartconnect-files"
     if [ "$webcam_bin" = 1 ]; then
         cp "target/$triple/release/smartconnect-webcam" "$app/Contents/MacOS/smartconnect-webcam"
     fi
@@ -215,6 +219,7 @@ build_arch() {
     echo "==> signing $arch (ad-hoc)"
     codesign --force --sign - --identifier "$BUNDLE_ID.helper" "$app/Contents/MacOS/smartconnect-mac-helper"
     codesign --force --sign - --identifier "$BUNDLE_ID.daemon" "$app/Contents/MacOS/smartconnectd"
+    codesign --force --sign - --identifier "$BUNDLE_ID.files" "$app/Contents/MacOS/smartconnect-files"
     if [ "$webcam_bin" = 1 ]; then
         codesign --force --sign - --identifier "$BUNDLE_ID.webcam" "$app/Contents/MacOS/smartconnect-webcam"
     fi
