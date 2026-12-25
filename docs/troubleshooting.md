@@ -309,6 +309,12 @@ For GStreamer-level detail, run the viewer by hand with
 
   The helper and the front-ends clear it themselves: the helper before mounting, the GTK app at startup and when
   you press Open, the Noctalia panel when it opens and on Open.
+- **macOS: `MFMount(): File system extension not enabled` even though macFUSE is enabled** in
+  System Settings → General → Login Items & Extensions: the daemon submits the mount to launchd
+  (`launchctl submit -l app.smartconnect.mac.files-mount`), because macFUSE's FSKit launch service
+  rejects mounts whose responsible process is the bundled app. If a mount still fails this way,
+  toggle macFUSE (local) off and on in that settings pane, restart the Mac if it asks, and check
+  `~/Library/Logs/SmartConnect/smartconnect-files.log`.
 - **Files say "Input/output error" for a while, then work again**: the phone went away (Wi-Fi drop,
   sleep, `smartconnectd` restarting). The mount stays up and reconnects by itself once the phone is
   connected again; nothing to do. After 10 minutes without the phone the helper unmounts.

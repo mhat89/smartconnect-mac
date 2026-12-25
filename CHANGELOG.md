@@ -20,6 +20,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The READM
   Works without OBS Virtual Camera. Also writes real-time camera state to `webcam-state.json`
   (camera id, torch, zoom, fps, decoded size, error).
 
+### Fixed
+
+- macOS: phone storage mounting from the app failed with `MFMount(): File system extension not
+  enabled` even with macFUSE enabled in System Settings. The daemon now submits
+  `smartconnect-files mount` to launchd (`launchctl submit`), so the mount no longer runs as a
+  descendant of the bundled app — which macFUSE's FSKit launch service rejects — and volumes
+  mount and list normally.
+
 ### Changed
 
 - macOS app: the Home header's **Phone**, **Messages** and **Settings** buttons now use the same

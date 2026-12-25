@@ -35,6 +35,14 @@ const MOUNT_STARTUP_GRACE: Duration = Duration::from_secs(65);
 const LIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Exponential backoff steps after repeated fast failures / stuck mounts.
 const RETRY_BACKOFF_SECS: &[u64] = &[4, 8, 16, 30, 60];
+/// launchd label for the macOS mount job. On macOS the mount is submitted to launchd
+/// instead of being spawned directly: a process spawned by this daemon inherits
+/// SmartConnect.app as its responsible process, and macFUSE's FSKit launch service
+/// rejects such bundled clients ("File system extension not enabled") even though
+/// the same binary mounts fine from a terminal. A launchd-submitted job has
+/// launchd as its responsible process and mounts normally.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const LAUNCHD_LABEL: &str = "app.smartconnect.mac.files-mount";
 
 /// The supervised `smartconnect-files mount` process and the user's latest intent.
 #[derive(Default)]
@@ -53,6 +61,10 @@ pub struct FilesMount {
     started_at: Mutex<Option<Instant>>,
     /// Earliest instant the supervisor may respawn after a failed attempt.
     next_retry_at: Mutex<Option<Instant>>,
+    /// macOS only: whether the launchd job was running at the previous poll, so an
+    /// exit between polls is reported once (mirrors the `Child` slot on Linux).
+    #[cfg(target_os = "macos")]
+    launchd_was_running: AtomicBool,
 }
 
 impl FilesMount {
@@ -92,17 +104,33 @@ impl FilesMount {
     /// Whether our mount process is still running. Reaps it when it exited on its own and
     /// returns `true` if a previously tracked child just died.
     fn poll_running(&self) -> (bool, bool) {
-        let mut slot = self.child.lock().unwrap();
+        #[cfg(target_os = "macos")]
+        {
+            let pid = launchd_pid();
+            let was = self.launchd_was_running.swap(pid.is_some(), Ordering::SeqCst);
+            if pid.is_none() {
+                let just_exited = was;
+                if just_exited {
+                    self.live.store(false, Ordering::SeqCst);
+                }
+                return (false, just_exited);
+            }
+            return (true, false);
+        }
+        #[allow(unreachable_code)]
+        {
+            let mut slot = self.child.lock().unwrap();
         let exited = match slot.as_mut() {
             Some(child) => !matches!(child.try_wait(), Ok(None)),
             None => return (false, false),
         };
-        if exited {
-            *slot = None;
-            self.live.store(false, Ordering::SeqCst);
-            return (false, true);
+            if exited {
+                *slot = None;
+                self.live.store(false, Ordering::SeqCst);
+                return (false, true);
+            }
+            (true, false)
         }
-        (true, false)
     }
 
     fn running(&self) -> bool {
@@ -148,9 +176,44 @@ impl FilesMount {
     /// Ask the mount process to unmount cleanly (SIGTERM so its signal handler runs
     /// `diskutil unmount force`), falling back to SIGKILL + explicit `diskutil unmount force`
     /// so macFUSE FSKit never leaves a dead ENXIO phantom mount under `/Volumes`.
+    #[allow(unreachable_code)]
     async fn stop_child(&self, force: bool) {
         *self.started_at.lock().unwrap() = None;
         self.live.store(false, Ordering::SeqCst);
+        #[cfg(target_os = "macos")]
+        {
+            let volumes = self.volumes();
+            let mut forced_kill = force;
+            if force && let Some(pid) = launchd_pid() {
+                signal(pid, libc::SIGKILL);
+            }
+            launchctl_remove();
+            let deadline = Instant::now() + STOP_GRACE;
+            while launchd_pid().is_some() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            if launchd_pid().is_some() {
+                forced_kill = true;
+                if let Some(pid) = launchd_pid() {
+                    signal(pid, libc::SIGKILL);
+                }
+                launchctl_remove();
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            self.launchd_was_running.store(false, Ordering::SeqCst);
+            if forced_kill {
+                for vol in volumes {
+                    let mut cmd = Command::new("diskutil");
+                    cmd.args(["unmount", "force", &vol])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null());
+                    let _ = tokio::time::timeout(Duration::from_secs(5), cmd.status()).await;
+                }
+            }
+            let _ = std::fs::remove_file(platform::runtime_dir().join("files-mounts.json"));
+            return;
+        }
         let volumes = self.volumes();
         let mut forced_kill = force;
         let child = self.child.lock().unwrap().take();
@@ -220,6 +283,7 @@ impl FilesMount {
 
     /// Start the mount process if it isn't running. `name` is the phone's display name, which the
     /// binary uses as the base volume name.
+    #[allow(unreachable_code)]
     fn spawn_mount(&self, name: &str) -> std::io::Result<()> {
         if self.running() {
             return Ok(());
@@ -228,6 +292,49 @@ impl FilesMount {
         // whether the volume is really mounted, so a stale copy must not mask a
         // fresh mount that has not produced a volume yet.
         let _ = std::fs::remove_file(platform::runtime_dir().join("files-mounts.json"));
+        #[cfg(target_os = "macos")]
+        {
+            // Submit to launchd so the mount process is not a descendant of this
+            // bundled daemon (see LAUNCHD_LABEL). A stale job record from a previous
+            // daemon run is removed first.
+            let bin = Self::binary();
+            let log_path = Self::log_path();
+            launchctl_remove();
+            let out = std::process::Command::new("launchctl")
+                .args(["submit", "-l", LAUNCHD_LABEL, "-o"])
+                .arg(&log_path)
+                .arg("-e")
+                .arg(&log_path)
+                .arg("--")
+                .arg(&bin)
+                .args(["mount", "--volname", name])
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| {
+                    std::io::Error::new(e.kind(), format!("launchctl submit {}: {e}", bin.display()))
+                })?;
+            if !out.status.success() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    format!(
+                        "launchctl submit failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ),
+                ));
+            }
+            info!(
+                pid = launchd_pid().unwrap_or_default(),
+                bin = %bin.display(),
+                volume = name,
+                log = %log_path.display(),
+                "files: mounting the phone's storage (launchd job)"
+            );
+            self.live.store(false, Ordering::SeqCst);
+            *self.started_at.lock().unwrap() = Some(Instant::now());
+            // So an instantly-failing job is seen as an exit by the next poll.
+            self.launchd_was_running.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
         let bin = Self::binary();
         let log_path = Self::log_path();
         let log = std::fs::OpenOptions::new().create(true).append(true).open(&log_path)?;
@@ -294,6 +401,13 @@ impl FilesMount {
                     let _ = child.wait().await;
                 }
             });
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // No Child handle in launchd mode: removing the job SIGTERMs the mount,
+            // whose handler unmounts cleanly.
+            launchctl_remove();
+            self.launchd_was_running.store(false, Ordering::SeqCst);
         }
         let _ = std::fs::remove_file(platform::runtime_dir().join("files-mounts.json"));
         with_result(self.status(), true, "unmounting")
@@ -417,6 +531,38 @@ fn last_log_line() -> Option<String> {
                 line.to_owned()
             }
         })
+}
+
+/// PID of the launchd mount job (`app.smartconnect.mac.files-mount`), if it is running.
+#[cfg(target_os = "macos")]
+fn launchd_pid() -> Option<u32> {
+    let out = std::process::Command::new("launchctl")
+        .args(["list", LAUNCHD_LABEL])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if let Some(rest) = line.trim().strip_prefix("\"PID\"") {
+            let digits: String = rest.chars().filter(|c| c.is_ascii_digit()).collect();
+            return digits.parse().ok();
+        }
+    }
+    None
+}
+
+/// Remove the launchd mount job (SIGTERM to the mount process), ignoring errors.
+#[cfg(target_os = "macos")]
+fn launchctl_remove() {
+    let _ = std::process::Command::new("launchctl")
+        .args(["remove", LAUNCHD_LABEL])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 fn signal(pid: u32, sig: libc::c_int) {
