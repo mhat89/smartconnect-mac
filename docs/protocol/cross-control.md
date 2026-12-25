@@ -139,6 +139,24 @@ exclusive keyboard focus, the pointer is locked (pointer-constraints), relative 
 the relative-pointer protocol, and compositor shortcuts are inhibited. Wayland clients cannot warp
 the pointer, so the return position is set with the lock's cursor-position hint.
 
+## macOS port
+
+- Same session/input protocol. The daemon (`src/helpers_macos.rs`) starts
+  `smartconnect-mac-helper cross-control --accept` when the phone sends svc 26 `cmd 0` and no
+  session holds the single-instance lock (`$TMPDIR/smartconnect/smartconnect-crosscontrol.lock`);
+  tile `"26"` is advertised in the macOS svc 25 cap map.
+- Edge capture is a `CGEventTap` on the helper's main run loop (session tap, default mode):
+  relative deltas come from the events' delta fields, the Mac cursor is warped back to an
+  anchor point and hidden while captured, and entry/leave follow the same overshoot rule
+  (default exit threshold 12 phone px, 350 ms re-entry cooldown) as the Linux client.
+  Requires Accessibility trust for the responsible app (SmartConnect); without it the helper
+  prints the requirement and exits.
+- The svc 25 in-use bit is reported through the daemon's merged cap map (`cap["26"] = 9` on
+  accept, restored to `1` on shutdown) instead of replacing the whole map.
+- Keyboard forwarding maps macOS virtual keycodes (HID usages) to set-1 scancodes with the
+  E0 flag where needed; media keys go as Android keycodes with flags `0x1000`, matching the
+  Linux client's table. Status: implemented, awaiting verification on a device.
+
 ## Drag and drop (service 24)
 
 Not implemented here; described for completeness (OBSERVED in the phone app). The phone's drag and

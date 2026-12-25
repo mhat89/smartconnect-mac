@@ -16,11 +16,17 @@
 //   camera-feed --width W --height H [--device-uid UID]
 //                              raw BGRA frames on stdin → the camera extension's sink stream
 //                              (default: OBS Virtual Camera), so every app sees the phone camera
+//   cross-control [--edge left|right|top|bottom] [--span START:END] [--gain N]
+//                 [--exit-px N] [--accept]
+//                              Cross Control (svc 26 + svc 16): push the pointer into the
+//                              chosen screen edge to control the phone; push back (or
+//                              Ctrl+Alt+Esc) to return. Needs Accessibility permission.
 //
 // Build with -Xlinker -sectcreate __TEXT __info_plist HelperInfo.plist so CoreBluetooth has the
 // usage description macOS requires.
 
 import AppKit
+import ApplicationServices
 import CoreBluetooth
 import CoreMedia
 import CoreMediaIO
@@ -518,11 +524,618 @@ func cameraFeed(width: Int, height: Int, deviceUID: String) -> Never {
     }
 }
 
+// MARK: - Cross Control (svc 26 session + svc 16 input, edge capture)
+//
+// Port of the Linux client's backend-independent core (crosscontrol/src/core.rs in the
+// Linux project): pushing the pointer into one screen edge starts/continues a svc 26
+// session; relative motion then drives a virtual cursor in phone pixels and buttons,
+// wheel and keys go to the phone over svc 16 (displayId 0). Pushing back past the shared
+// edge (or Ctrl+Alt+Esc) returns control to the Mac. Input capture is a CGEventTap on
+// the main run loop and needs Accessibility trust for SmartConnect.
+//
+//   cross-control [--edge left|right|top|bottom] [--span START:END] [--accept]
+//       [--gain N] [--exit-px N]
+//       --accept: request control right away (spawned by the daemon for a phone cmd 0)
+
+/// macOS virtual keycode (USB HID usage) → (set-1 scancode, svc 16 flags).
+/// E0-prefixed keys carry flags 0x100; media keys go as Android keycodes with 0x1000.
+private let ccKeyMap: [UInt16: (Int64, Int64)] = [
+    // Letters (kVK_ANSI_* → set-1).
+    0: (0x1E, 0), 11: (0x30, 0), 8: (0x2E, 0), 2: (0x20, 0), 14: (0x12, 0), 3: (0x21, 0),
+    5: (0x22, 0), 4: (0x23, 0), 38: (0x24, 0), 40: (0x25, 0), 37: (0x26, 0), 46: (0x32, 0),
+    45: (0x31, 0), 31: (0x18, 0), 35: (0x19, 0), 12: (0x10, 0), 15: (0x13, 0), 1: (0x1F, 0),
+    17: (0x14, 0), 32: (0x16, 0), 34: (0x17, 0), 9: (0x2F, 0), 13: (0x11, 0), 7: (0x2D, 0),
+    16: (0x15, 0), 6: (0x2C, 0),
+    // Digits and punctuation.
+    18: (0x02, 0), 19: (0x03, 0), 20: (0x04, 0), 21: (0x05, 0), 23: (0x06, 0), 22: (0x07, 0),
+    26: (0x08, 0), 28: (0x09, 0), 25: (0x0A, 0), 29: (0x0B, 0), 27: (0x0C, 0), 24: (0x0D, 0),
+    33: (0x1A, 0), 30: (0x1B, 0), 41: (0x27, 0), 39: (0x28, 0), 50: (0x29, 0), 43: (0x33, 0),
+    47: (0x34, 0), 44: (0x35, 0), 42: (0x2B, 0),
+    // Editing / whitespace.
+    51: (0x0E, 0), 53: (0x01, 0), 36: (0x1C, 0), 48: (0x0F, 0), 49: (0x39, 0), 57: (0x3A, 0),
+    // Modifiers: left, then right (E0).
+    59: (0x1D, 0), 62: (0x1D, 0x100), 58: (0x38, 0), 61: (0x38, 0x100),
+    56: (0x2A, 0), 60: (0x36, 0), 55: (0x5B, 0x100), 54: (0x5C, 0x100),
+    // Function keys.
+    122: (0x3B, 0), 120: (0x3C, 0), 99: (0x3D, 0), 118: (0x3E, 0), 96: (0x3F, 0), 97: (0x40, 0),
+    98: (0x41, 0), 100: (0x42, 0), 101: (0x43, 0), 109: (0x44, 0), 103: (0x57, 0), 111: (0x58, 0),
+    // Navigation cluster (E0).
+    123: (0x4B, 0x100), 124: (0x4D, 0x100), 125: (0x50, 0x100), 126: (0x48, 0x100),
+    115: (0x47, 0x100), 119: (0x4F, 0x100), 116: (0x49, 0x100), 121: (0x51, 0x100),
+    117: (0x53, 0x100),
+    // Keypad specials.
+    76: (0x1C, 0x100), 75: (0x35, 0x100), 67: (0x37, 0), 78: (0x4A, 0), 69: (0x4E, 0),
+    // Media keys → Android keycodes.
+    72: (24, 0x1000), 74: (25, 0x1000), 71: (164, 0x1000),
+]
+
+private enum CCSession {
+    case idle
+    case requesting(Date)
+    case connected
+}
+
+private func ccConnect(_ path: String) -> Int32 {
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { return -1 }
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let bytes = Array(path.utf8)
+    guard bytes.count < MemoryLayout.size(ofValue: addr.sun_path) else { close(fd); return -1 }
+    withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+        ptr.withMemoryRebound(to: CChar.self, capacity: bytes.count) { dst in
+            for (i, b) in bytes.enumerated() { dst[i] = CChar(bitPattern: b) }
+        }
+    }
+    let size = socklen_t(MemoryLayout<sockaddr_un>.size)
+    let ok = withUnsafePointer(to: &addr) { p in
+        p.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, size) }
+    }
+    if ok != 0 { close(fd); return -1 }
+    return fd
+}
+
+private func ccWriteLine(fd: Int32, _ line: String) -> Bool {
+    var data = Data(line.utf8)
+    data.append(0x0A)
+    var off = 0
+    return data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Bool in
+        while off < raw.count {
+            let n = Darwin.write(fd, raw.baseAddress!.advanced(by: off), raw.count - off)
+            if n > 0 { off += n }
+            else if n < 0 && errno == EINTR { continue }
+            else { return false }
+        }
+        return true
+    }
+}
+
+/// Blocking line reader for a socket fd; calls `onLine` per JSON line, `onEnd` at EOF.
+private func ccReadLines(fd: Int32, onLine: @escaping (String) -> Void, onEnd: @escaping () -> Void) {
+    var buf: [UInt8] = []
+    var chunk = [UInt8](repeating: 0, count: 8192)
+    while true {
+        let n = chunk.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress!, $0.count) }
+        if n < 0 && errno == EINTR { continue }
+        if n <= 0 { break }
+        buf.append(contentsOf: chunk[..<n])
+        while let nl = buf.firstIndex(of: 0x0A) {
+            let line = String(decoding: buf[..<nl], as: UTF8.self)
+            buf.removeFirst(nl + 1)
+            if !line.isEmpty { onLine(line) }
+        }
+    }
+    onEnd()
+}
+
+private final class CrossControl {
+    var edge = "right" // left | right | top | bottom
+    var spanStart = 0.0
+    var spanEnd = 1.0
+    var gain = 1.6
+    var exitPx = 12.0
+
+    var session: CCSession = .idle
+    var cid: Int64 = Int64(getpid() % 1000) * 100
+    var phoneW = 1080.0
+    var phoneH = 2400.0
+    var pendingEnter = false
+    var edgePos = 0.5
+    var captured = false
+    var vx = 0.0
+    var vy = 0.0
+    var overshoot = 0.0
+    var moveDirty = false
+    var lastMove = Date()
+    var heldKeys = Set<Int64>()
+    var heldMacCodes = Set<UInt16>()
+    var heldButtons = Set<Int64>()
+    var scrollAcc = 0.0
+    var cooldownUntil = Date()
+    var cursorHidden = false
+    var anchor = CGPoint.zero
+    var entryPoint = CGPoint.zero
+
+    var tap: CFMachPort?
+    var signalSources: [DispatchSourceSignal] = []
+    var tickSource: DispatchSourceTimer?
+    var watchFd: Int32 = -1
+    var cmdFd: Int32 = -1
+    let writeLock = NSLock()
+    var lockFd: Int32 = -1
+
+    var screenW: Double { Double(CGDisplayBounds(CGMainDisplayID()).width) }
+    var screenH: Double { Double(CGDisplayBounds(CGMainDisplayID()).height) }
+
+    func log(_ message: String) {
+        FileHandle.standardError.write(("cross-control: \(message)\n").data(using: .utf8)!)
+    }
+
+    // MARK: daemon socket
+
+    func sendSvc(_ service: Int, _ data: [String: Any]) {
+        guard let payload = try? JSONSerialization.data(withJSONObject: ["cmd": "send", "service": service, "data": data]),
+              let line = String(data: payload, encoding: .utf8) else { return }
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        if cmdFd >= 0 && !ccWriteLine(fd: cmdFd, line) {
+            log("daemon write failed")
+        }
+    }
+
+    func inputSvc16(cmd: Int, data: [String: Any]) {
+        sendSvc(16, ["cmd": cmd, "data": data, "messageId": 0, "instanceId": 0])
+    }
+
+    func connectDaemon() -> Bool {
+        let path = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/SmartConnect/control.sock").path
+        watchFd = ccConnect(path)
+        cmdFd = ccConnect(path)
+        guard watchFd >= 0, cmdFd >= 0 else {
+            log("is smartconnectd running? (control socket \(path))")
+            return false
+        }
+        writeLock.lock()
+        _ = ccWriteLine(fd: watchFd, "{\"cmd\":\"watch\",\"services\":[26,16,25]}")
+        writeLock.unlock()
+        let drainFd = cmdFd
+        Thread.detachNewThread {
+            ccReadLines(fd: drainFd, onLine: { line in
+                if line.contains("\"ok\":false") {
+                    FileHandle.standardError.write(("cross-control: daemon: \(line)\n").data(using: .utf8)!)
+                }
+            }, onEnd: {})
+        }
+        Thread.detachNewThread { [weak self] in
+            guard let self else { return }
+            ccReadLines(fd: self.watchFd, onLine: { line in
+                guard let data = line.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+                DispatchQueue.main.async { self.onDaemonLine(obj) }
+            }, onEnd: {
+                DispatchQueue.main.async { self.shutdown(exitCode: 0) }
+            })
+        }
+        return true
+    }
+
+    // MARK: svc 26 session
+
+    func requestControl() {
+        cid += 1
+        session = .requesting(Date())
+        log("svc26 -> cmd 1 cid \(cid)")
+        sendSvc(26, ["ver": "1", "cmd": 1, "cid": cid, "code": 0, "trigger": 1, "controller": true])
+    }
+
+    func onDaemonLine(_ msg: [String: Any]) {
+        guard (msg["service"] as? NSNumber)?.intValue == 26 else { return }
+        var data = msg["data"] as? [String: Any] ?? [:]
+        if let s = msg["data"] as? String, let d = s.data(using: .utf8),
+           let parsed = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+            data = parsed
+        }
+        let cmd = (data["cmd"] as? NSNumber)?.intValue ?? -1
+        func int(_ k: String) -> Int { (data[k] as? NSNumber)?.intValue ?? 0 }
+        switch cmd {
+        case 0:
+            requestControl()
+        case 2:
+            if int("code") == 1 {
+                phoneW = Double(max(1, int("width")))
+                phoneH = Double(max(1, int("height")))
+                session = .connected
+                log("accepted: phone \(int("width"))x\(int("height")) supportTouch=\(String(describing: data["supportTouch"]))")
+                sendSvc(25, ["ver": "1", "cmd": 1, "cap": ["26": 9]])
+                if pendingEnter {
+                    pendingEnter = false
+                    enter()
+                }
+            } else {
+                log("DENIED by phone (code \(int("code"))): allow Cross Control on the phone?")
+                session = .idle
+                pendingEnter = false
+                cooldownUntil = Date().addingTimeInterval(3)
+            }
+        case 5:
+            log("phone ended cross control")
+            sendSvc(26, ["ver": "1", "cmd": 6, "cid": int("cid")])
+            session = .idle
+            pendingEnter = false
+            if captured { leave(reason: "phone disconnect") }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { exit(0) }
+        case 6:
+            session = .idle
+            pendingEnter = false
+            if captured { leave(reason: "disconnect ack") }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { exit(0) }
+        case 7:
+            let w = Double(max(1, int("width")))
+            let h = Double(max(1, int("height")))
+            vx = vx / phoneW * w
+            vy = vy / phoneH * h
+            phoneW = w
+            phoneH = h
+            log("phone geometry now \(w)x\(h)")
+        default:
+            break
+        }
+    }
+
+    // MARK: capture state
+
+    func inSpan(_ along: Double) -> Bool {
+        along >= spanStart - 0.005 && along <= spanEnd + 0.005
+    }
+
+    /// The pointer reached the chosen edge. Returns true when the event was consumed
+    /// (entered, or entered pending the phone's answer).
+    func edgeHit(location: CGPoint, dx: Double, dy: Double) -> Bool {
+        guard !captured, Date() >= cooldownUntil else { return false }
+        let along: Double
+        switch edge {
+        case "right":
+            guard location.x >= screenW - 2, dx > 0 else { return false }
+            along = Double(location.y / max(1, screenH))
+        case "left":
+            guard location.x <= 1, dx < 0 else { return false }
+            along = Double(location.y / max(1, screenH))
+        case "bottom":
+            guard location.y >= screenH - 2, dy > 0 else { return false }
+            along = Double(location.x / max(1, screenW))
+        case "top":
+            guard location.y <= 1, dy < 0 else { return false }
+            along = Double(location.x / max(1, screenW))
+        default:
+            return false
+        }
+        guard inSpan(along) else { return false }
+        edgePos = min(1, max(0, (along - spanStart) / max(1e-6, spanEnd - spanStart)))
+        entryPoint = location
+        switch session {
+        case .connected:
+            enter()
+        case .requesting:
+            pendingEnter = true
+        case .idle:
+            pendingEnter = true
+            requestControl()
+        }
+        return true
+    }
+
+    func enter() {
+        guard !captured else { return }
+        switch edge {
+        case "right": vx = 0; vy = edgePos * phoneH
+        case "left": vx = phoneW - 1; vy = edgePos * phoneH
+        case "bottom": vx = edgePos * phoneW; vy = 0
+        default: vx = edgePos * phoneW; vy = phoneH - 1 // top
+        }
+        clampCursor()
+        overshoot = 0
+        captured = true
+        switch edge {
+        case "right": anchor = CGPoint(x: max(0, screenW - 3), y: entryPoint.y)
+        case "left": anchor = CGPoint(x: 2, y: entryPoint.y)
+        case "bottom": anchor = CGPoint(x: entryPoint.x, y: max(0, screenH - 3))
+        default: anchor = CGPoint(x: entryPoint.x, y: 2)
+        }
+        if !cursorHidden {
+            CGDisplayHideCursor(CGMainDisplayID())
+            cursorHidden = true
+        }
+        CGWarpMouseCursorPosition(anchor)
+        log("-> phone at (\(Int(vx)),\(Int(vy)))")
+        sendSvc(26, ["ver": "1", "cmd": 4, "show": true])
+        moveDirty = true
+        flushMove(force: true)
+    }
+
+    @discardableResult
+    func leave(reason: String) -> Bool {
+        guard captured else { return false }
+        captured = false
+        flushMove(force: true)
+        releaseAll()
+        sendSvc(26, ["ver": "1", "cmd": 4, "show": false])
+        if cursorHidden {
+            CGDisplayShowCursor(CGMainDisplayID())
+            cursorHidden = false
+        }
+        let frac: Double = (edge == "left" || edge == "right") ? vy / max(1, phoneH) : vx / max(1, phoneW)
+        let point: CGPoint
+        switch edge {
+        case "right": point = CGPoint(x: max(0, screenW - 3), y: min(max(0, frac * screenH), screenH - 1))
+        case "left": point = CGPoint(x: 2, y: min(max(0, frac * screenH), screenH - 1))
+        case "bottom": point = CGPoint(x: min(max(0, frac * screenW), screenW - 1), y: max(0, screenH - 3))
+        default: point = CGPoint(x: min(max(0, frac * screenW), screenW - 1), y: 2)
+        }
+        CGWarpMouseCursorPosition(point)
+        cooldownUntil = Date().addingTimeInterval(0.35)
+        log("<- PC (\(reason))")
+        return true
+    }
+
+    func releaseAll() {
+        let x = Int64(vx), y = Int64(vy)
+        for encoded in heldKeys {
+            let key = encoded / 10000, flags = encoded % 10000
+            inputSvc16(cmd: 3, data: ["displayId": 0, "flags": flags, "key": key, "down": false, "metaState": 0])
+        }
+        heldKeys.removeAll()
+        heldMacCodes.removeAll()
+        for b in heldButtons {
+            inputSvc16(cmd: 5, data: ["displayId": 0, "key": b, "x": x, "y": y, "down": false])
+        }
+        heldButtons.removeAll()
+    }
+
+    func clampCursor() {
+        vx = min(max(0, vx), max(0, phoneW - 1))
+        vy = min(max(0, vy), max(0, phoneH - 1))
+    }
+
+    /// Returns true when control should return to the PC (edge overshoot).
+    func onRelative(dx: Double, dy: Double) -> Bool {
+        guard captured, dx != 0 || dy != 0 else { return false }
+        let ndx = dx * gain, ndy = dy * gain
+        let nx = vx + ndx, ny = vy + ndy
+        let back: Double
+        switch edge {
+        case "right": back = -nx
+        case "left": back = nx - (phoneW - 1)
+        case "bottom": back = -ny
+        default: back = ny - (phoneH - 1) // top
+        }
+        if back > 0 { overshoot += back } else { overshoot = 0 }
+        vx = nx
+        vy = ny
+        clampCursor()
+        moveDirty = true
+        return overshoot > exitPx && heldButtons.isEmpty
+    }
+
+    func flushMove(force: Bool) {
+        guard moveDirty, force || Date().timeIntervalSince(lastMove) >= 0.008 else { return }
+        moveDirty = false
+        lastMove = Date()
+        inputSvc16(cmd: 4, data: ["displayId": 0, "x": Int64(vx), "y": Int64(vy)])
+    }
+
+    func onButton(svcKey: Int64, pressed: Bool) {
+        guard captured else { return }
+        flushMove(force: true)
+        if pressed { heldButtons.insert(svcKey) } else { heldButtons.remove(svcKey) }
+        inputSvc16(cmd: 5, data: ["displayId": 0, "key": svcKey, "x": Int64(vx), "y": Int64(vy), "down": pressed])
+    }
+
+    func onScroll(notches: Double) {
+        guard captured else { return }
+        scrollAcc += notches
+        let n = scrollAcc.rounded(.towardZero)
+        scrollAcc -= n
+        if n == 0 { return }
+        for _ in 0..<Int(abs(n)) {
+            inputSvc16(cmd: 5, data: ["displayId": 0, "key": 4, "x": Int64(vx), "y": Int64(vy), "down": n > 0])
+        }
+    }
+
+    /// Returns true when the emergency escape (Ctrl+Alt+Esc) asks to leave.
+    func onKey(macCode: UInt16, pressed: Bool) -> Bool {
+        guard captured else { return false }
+        if pressed { heldMacCodes.insert(macCode) } else { heldMacCodes.remove(macCode) }
+        let h = heldMacCodes
+        if pressed && macCode == 53 && (h.contains(59) || h.contains(62)) && (h.contains(58) || h.contains(61)) {
+            return true
+        }
+        guard let (key, flags) = ccKeyMap[macCode] else { return false }
+        let encoded = key * 10000 + flags
+        if pressed {
+            heldKeys.insert(encoded)
+        } else if heldKeys.remove(encoded) == nil {
+            return false // never sent the press (held before capture)
+        }
+        inputSvc16(cmd: 3, data: ["displayId": 0, "flags": flags, "key": key, "down": pressed, "metaState": 0])
+        return false
+    }
+
+    func tick() {
+        if case let .requesting(since) = session, Date().timeIntervalSince(since) > 4 {
+            log("no svc26 cmd 2 reply within 4 s (phone connected? \"26\" advertised?)")
+            session = .idle
+            pendingEnter = false
+            cooldownUntil = Date().addingTimeInterval(2)
+        }
+        flushMove(force: false)
+    }
+
+    func shutdown(exitCode: Int32 = 0) {
+        if captured { leave(reason: "shutdown") }
+        if case .idle = session {} else {
+            log("svc26 -> cmd 5 stop")
+            sendSvc(26, ["ver": "1", "cmd": 5, "cid": cid])
+            sendSvc(25, ["ver": "1", "cmd": 1, "cap": ["26": 1]])
+            session = .idle
+        }
+        exit(exitCode)
+    }
+
+    // MARK: event tap
+
+    func handleTap(type: CGEventType, event: CGEvent, flags: CGEventFlags) -> CGEvent? {
+        switch type {
+        case .tapDisabledByUserInput, .tapDisabledByTimeout:
+            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
+            return event
+        case .mouseMoved:
+            let dx = Double(event.getIntegerValueField(.mouseEventDeltaX))
+            let dy = Double(event.getIntegerValueField(.mouseEventDeltaY))
+            if captured {
+                if onRelative(dx: dx, dy: dy) {
+                    leave(reason: "edge")
+                } else {
+                    CGWarpMouseCursorPosition(anchor)
+                }
+                return nil
+            }
+            return edgeHit(location: event.location, dx: dx, dy: dy) ? nil : event
+        case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp:
+            guard captured else { return event }
+            let pressed = type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown
+            let button = event.getIntegerValueField(.mouseEventButtonNumber)
+            let svcKey: Int64 = button == 1 ? 2 : (button == 2 ? 3 : 1) // middle, right, left(default)
+            onButton(svcKey: svcKey, pressed: pressed)
+            return nil
+        case .scrollWheel:
+            guard captured else { return event }
+            let continuous = event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
+            let notches: Double
+            if continuous {
+                // kCGScrollWheelEventFixedPointDeltaAxis1 (97); no Swift enum case for it.
+                notches = -event.getDoubleValueField(CGEventField(rawValue: 97)!) / 3.0
+            } else {
+                notches = -Double(event.getIntegerValueField(.scrollWheelEventDeltaAxis1))
+            }
+            onScroll(notches: notches)
+            return nil
+        case .keyDown:
+            guard captured else { return event }
+            if onKey(macCode: UInt16(event.getIntegerValueField(.keyboardEventKeycode)), pressed: true) {
+                leave(reason: "Ctrl+Alt+Esc")
+            }
+            return nil
+        case .keyUp:
+            guard captured else { return event }
+            _ = onKey(macCode: UInt16(event.getIntegerValueField(.keyboardEventKeycode)), pressed: false)
+            return nil
+        case .flagsChanged:
+            guard captured else { return event }
+            let code = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+            let active: Bool
+            switch code {
+            case 56, 60: active = flags.contains(.maskShift)
+            case 59, 62: active = flags.contains(.maskControl)
+            case 58, 61: active = flags.contains(.maskAlternate)
+            case 55, 54: active = flags.contains(.maskCommand)
+            default: active = false
+            }
+            if ccKeyMap[code] != nil {
+                _ = onKey(macCode: code, pressed: active)
+            }
+            return nil
+        default:
+            return event
+        }
+    }
+}
+
+private func ccTapCallback(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent,
+                           refcon: UnsafeMutableRawPointer?) -> Unmanaged<CGEvent>? {
+    guard let refcon else { return Unmanaged.passUnretained(event) }
+    let ctl = Unmanaged<CrossControl>.fromOpaque(refcon).takeUnretainedValue()
+    // The tap callback carries no flags parameter in Swift's CGEventTapCallBack;
+    // read them off the event instead.
+    return ctl.handleTap(type: type, event: event, flags: event.flags).map { Unmanaged.passUnretained($0) }
+}
+
+private func crossControlMain(edge: String, span: String, accept: Bool, gain: Double, exitPx: Double) -> Never {
+    let ctl = CrossControl()
+    ctl.edge = ["left", "right", "top", "bottom"].contains(edge) ? edge : "right"
+    ctl.gain = gain > 0 ? gain : ctl.gain
+    ctl.exitPx = exitPx > 0 ? exitPx : ctl.exitPx
+    if let sep = span.firstIndex(of: ":"),
+       let a = Double(span[..<sep]), let b = Double(span[span.index(after: sep)...]),
+       (0.0...1.0).contains(a), a < b, b <= 1.0 {
+        ctl.spanStart = a
+        ctl.spanEnd = b
+    }
+
+    // Single instance (the daemon checks this lock before spawning another).
+    let runtimeDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("smartconnect")
+    try? FileManager.default.createDirectory(at: runtimeDir, withIntermediateDirectories: true)
+    let lockPath = runtimeDir.appendingPathComponent("smartconnect-crosscontrol.lock").path
+    let fd = Darwin.open(lockPath, O_RDWR | O_CREAT, 0o644)
+    guard fd >= 0, flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+        ctl.log("another cross-control session is already running; exiting")
+        exit(0)
+    }
+    ctl.lockFd = fd
+    let pidText = "\(getpid())"
+    _ = pidText.withCString { Darwin.write(fd, $0, pidText.count) }
+
+    guard AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeRetainedValue() as String: true] as CFDictionary) else {
+        fail("cross-control: Accessibility permission is required (System Settings > Privacy & Security > Accessibility — allow SmartConnect)")
+    }
+
+    guard ctl.connectDaemon() else { exit(1) }
+    if accept {
+        ctl.requestControl()
+    }
+
+    signal(SIGPIPE, SIG_IGN)
+    for sig in [SIGTERM, SIGINT] {
+        let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+        source.setEventHandler { ctl.shutdown() }
+        source.resume()
+        ctl.signalSources.append(source)
+        signal(sig, SIG_IGN)
+    }
+
+    let tick = DispatchSource.makeTimerSource(queue: .main)
+    tick.schedule(deadline: .now() + 0.05, repeating: 0.05)
+    tick.setEventHandler { ctl.tick() }
+    tick.resume()
+    ctl.tickSource = tick
+
+    var mask: CGEventMask = 0
+    for t in [CGEventType.mouseMoved, .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
+              .otherMouseDown, .otherMouseUp, .scrollWheel, .keyDown, .keyUp, .flagsChanged] {
+        mask |= CGEventMask(1) << CGEventMask(t.rawValue)
+    }
+    guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
+                                      options: .defaultTap, eventsOfInterest: mask,
+                                      callback: ccTapCallback,
+                                      userInfo: Unmanaged.passUnretained(ctl).toOpaque()) else {
+        fail("cross-control: can't create the event tap")
+    }
+    ctl.tap = tap
+    guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
+        fail("cross-control: can't create the tap run-loop source")
+    }
+    CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+    CGEvent.tapEnable(tap: tap, enable: true)
+    ctl.log("ready (edge: \(ctl.edge))")
+    CFRunLoopRun()
+    exit(0)
+}
+
 // MARK: - Entry point
 
 let args = Array(CommandLine.arguments.dropFirst())
 guard let command = args.first else {
-    fail("usage: smartconnect-mac-helper <pasteboard-watch|pasteboard-copy|pasteboard-copy-image|pasteboard-copy-files|lock-screen|session-locked|session-locked-wait|ble-advertise|ble-wake|ble-watch-power|camera-feed>")
+    fail("usage: smartconnect-mac-helper <pasteboard-watch|pasteboard-copy|pasteboard-copy-image|pasteboard-copy-files|lock-screen|session-locked|session-locked-wait|ble-advertise|ble-wake|ble-watch-power|camera-feed|cross-control>")
 }
 
 func option(_ name: String) -> String? {
@@ -552,5 +1165,11 @@ case "camera-feed":
     let width = Int(option("--width") ?? "1920") ?? 1920
     let height = Int(option("--height") ?? "1080") ?? 1080
     cameraFeed(width: width, height: height, deviceUID: option("--device-uid") ?? obsCameraDeviceUUID)
+case "cross-control":
+    crossControlMain(edge: option("--edge") ?? "right",
+                     span: option("--span") ?? "0:1",
+                     accept: args.contains("--accept"),
+                     gain: Double(option("--gain") ?? "1.6") ?? 1.6,
+                     exitPx: Double(option("--exit-px") ?? "12") ?? 12)
 default: fail("unknown command \(command)")
 }

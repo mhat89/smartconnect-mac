@@ -56,7 +56,7 @@ fn caps_with(extra: &[(String, i64)], all_tiles: bool) -> Value {
     // or --all-tiles. Advertised-but-not-yet-verified tiles just make a tap wait ~20 s on the
     // phone and time out.
     #[cfg(target_os = "macos")]
-    let mut cap = json!({ "1": 1, "3": 1, "9": 1, "13": 1, "15": 1, "22": 1 });
+    let mut cap = json!({ "1": 1, "3": 1, "9": 1, "13": 1, "15": 1, "22": 1, "26": 1 });
     #[cfg(not(target_os = "macos"))]
     let mut cap = json!({ "3": 1, "13": 1, "15": 1, "22": 1, "26": 1 });
     if let Some(map) = cap.as_object_mut() {

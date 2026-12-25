@@ -10,6 +10,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The READM
 
 ### Added
 
+- macOS Cross Control: push the mouse past the right screen edge to control the phone (pointer,
+  clicks, wheel and keyboard over svc 16), push back or press Ctrl+Alt+Esc to return. Started
+  from the phone's Cross Control tile; needs the Accessibility permission for SmartConnect.
+  Clipboard text sync already worked both ways; Cast to TV (Miracast) is not available on macOS
+  (no Miracast sender API — the Linux project's GNOME Network Displays launcher has no equivalent).
 - macOS app: the Home **Files** tile now opens a gallery-style browser for the phone's mounted
   storage — a thumbnail grid of the folders and files on each macFUSE volume, with breadcrumbs,
   QuickLook preview, Finder drag-out and drag-in to copy files onto the phone. The tile itself

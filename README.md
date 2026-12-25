@@ -171,7 +171,8 @@ of the phone app may behave differently. See [known limitations](#known-limitati
 | PC lock tile | ✅ | Locks the session through the helper (screen-lock state is streamed so the phone's tile updates). |
 | Hotspot tile | 🟡 | The phone starts a hotspot with PC-chosen credentials. |
 | Webcam tile (phone camera as a Mac camera) | ✅ | Start **Webcam** from the phone tile or menu-bar panel. Choose **OBS Virtual Camera** in FaceTime, Zoom or your browser, or use the in-app live preview (no OBS needed). The panel controls the lens, light and zoom. Video runs at 1280×720 at 30 fps, scaled to 1920×1080. Requires GStreamer, which can stay closed. See [webcam setup](docs/usage.md#phone-as-a-webcam). |
-| Cross Control, phone as a display | ❌ | Available only in the Linux project. |
+| Cross Control (mouse/keyboard sharing) | 🟡 | Push the mouse past the right screen edge to control the phone; push back (or Ctrl+Alt+Esc) to return. Needs Accessibility permission for SmartConnect (System Settings → Privacy & Security). Started from the phone's Cross Control tile. |
+| Phone as a display | ❌ | Available only in the Linux project. |
 
 </details>
 
@@ -275,8 +276,9 @@ state folder for details.
 
 - **Only one phone at a time.** The daemon pairs and connects a single phone. Disconnect it before
   pairing another.
-- **Cross Control and phone-as-a-display are not implemented on macOS.** Those features live in
-  the Linux project. The tiles can still be advertised (they time out on the phone).
+- **Phone-as-a-display is not implemented on macOS.** That feature lives in the Linux project.
+  The tile can still be advertised (it times out on the phone). Cross Control *is* implemented
+  on macOS (see the feature matrix) but needs the Accessibility permission.
 - **The webcam appears as "OBS Virtual Camera".** A camera with its own name needs our own
   CoreMediaIO camera extension, which macOS only loads when signed by a paid Apple Developer
   account. The OBS extension is already signed, so this port feeds that one. For the same reason
