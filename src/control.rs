@@ -170,6 +170,25 @@ fn json_command(daemon: &Daemon, v: &serde_json::Value) -> String {
         }
         // {"cmd":"notif_mute","pkg":"com.example","mute":true|false}: per-app mute list (no pkg: list it).
         "notif_mute" => crate::notifications::mute_command(v).to_string(),
+        // {"cmd":"notif_clear","keys":[...]} (or a single "key"): forget notifications the user
+        // cleared in the desktop UI, so they stay gone after a restart.
+        "notif_clear" => {
+            let mut keys: Vec<String> = v
+                .get("keys")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|item| item.as_str())
+                .map(str::to_owned)
+                .collect();
+            if keys.is_empty() {
+                if let Some(key) = v.get("key").and_then(serde_json::Value::as_str) {
+                    keys.push(key.to_owned());
+                }
+            }
+            let removed = daemon.status.clear_notifications(&keys);
+            json!({ "ok": true, "removed": removed }).to_string()
+        }
         // {"cmd":"dnd","on":true|false}: ask the phone to stop sending notifications to this PC.
         "dnd" => {
             let Some(on) = v.get("on").and_then(serde_json::Value::as_bool) else {

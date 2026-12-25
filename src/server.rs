@@ -135,6 +135,7 @@ impl Daemon {
         let dnd_config = session_dir.with_file_name("dnd");
         let dnd = std::fs::read_to_string(&dnd_config).is_ok_and(|s| matches!(s.trim(), "1" | "true"));
         let status = StatusHub::new(!pairing.is_empty(), Some(qr.svg_path.display().to_string()), None);
+        status.restore_notifications();
         status.set_receive_dir(&receive_dir);
         status.set_dnd(dnd);
         let phone_ip = endpoints.values().next().map(SocketAddr::ip);

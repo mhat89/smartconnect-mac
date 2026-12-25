@@ -22,6 +22,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The READM
 
 ### Fixed
 
+- macOS app: the Notifications widget list no longer empties on every app restart. The daemon
+  now persists the recent-notifications list to `notifications-cache.json` (owner-only) and
+  restores it at startup; entries cleared in the UI stay cleared across restarts.
 - macOS: phone storage mounting from the app failed with `MFMount(): File system extension not
   enabled` even with macFUSE enabled in System Settings. The daemon now submits
   `smartconnect-files mount` to launchd (`launchctl submit`), so the mount no longer runs as a

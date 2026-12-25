@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
@@ -39,7 +39,9 @@ pub struct PhoneStatus {
     /// The phone's address for this session (the WebSocket peer). Helpers that pull from servers
     /// the phone advertises (the fex transfer behind `smartconnect-fex`) connect to it.
     pub phone_address: Option<String>,
-    /// Recent phone notifications, newest first (memory only, never written to disk).
+    /// Recent phone notifications, newest first. Persisted to
+    /// `<state dir>/notifications-cache.json` (see `StatusHub::restore_notifications`)
+    /// so the list survives a daemon/app restart; the phone never resends old entries.
     pub notifications: Vec<PhoneNotification>,
     /// Folder where files sent from the phone are saved.
     pub receive_dir: Option<String>,
@@ -61,7 +63,7 @@ pub struct ReceivedFile {
     pub received_at: u64,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PhoneNotification {
     pub key: String,
@@ -78,16 +80,104 @@ pub struct PhoneNotification {
 const MAX_NOTIFICATIONS: usize = 30;
 const MAX_RECENT_FILES: usize = 40;
 
+/// File name of the persisted recent-notifications list (`<state dir>/notifications-cache.json`).
+const NOTIF_CACHE_FILE: &str = "notifications-cache.json";
+
 pub struct StatusHub {
     state: Mutex<PhoneStatus>,
     wallpaper_md5: Mutex<Option<String>>,
     changes: broadcast::Sender<String>,
+    /// Set by `restore_notifications` (daemon startup only, so unit tests neither read
+    /// nor write the user's real cache); `None` disables persistence.
+    cache_path: Mutex<Option<PathBuf>>,
 }
 
 impl StatusHub {
     pub fn new(paired: bool, pairing_qr: Option<String>, pairing_payload: Option<String>) -> Self {
         let state = PhoneStatus { paired, pairing_qr, pairing_payload, ..Default::default() };
-        Self { state: Mutex::new(state), wallpaper_md5: Mutex::new(None), changes: broadcast::channel(32).0 }
+        Self {
+            state: Mutex::new(state),
+            wallpaper_md5: Mutex::new(None),
+            changes: broadcast::channel(32).0,
+            cache_path: Mutex::new(None),
+        }
+    }
+
+    /// Enables persistence and loads the saved recent-notifications list, if any.
+    /// Called once at daemon startup; a missing or unreadable cache starts empty.
+    pub fn restore_notifications(&self) {
+        let path = crate::platform::state_dir().join(NOTIF_CACHE_FILE);
+        *self.cache_path.lock().unwrap() = Some(path.clone());
+        let entries: Vec<PhoneNotification> = match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    warn!("notifications: ignoring unreadable cache {}: {e}", path.display());
+                    return;
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                warn!("notifications: cannot read cache {}: {e}", path.display());
+                return;
+            }
+        };
+        let mut state = self.state.lock().unwrap();
+        state.notifications = entries;
+        state.notifications.truncate(MAX_NOTIFICATIONS);
+        let count = state.notifications.len();
+        drop(state);
+        if count > 0 {
+            info!("notifications: restored {count} saved notification(s) from {}", path.display());
+        }
+    }
+
+    /// Atomically writes the current notifications list (owner-only: bodies are personal data).
+    fn persist_notifications(&self) {
+        use std::io::Write;
+        let Some(path) = self.cache_path.lock().unwrap().clone() else { return };
+        let entries = self.state.lock().unwrap().notifications.clone();
+        let Ok(data) = serde_json::to_vec(&entries) else { return };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("json.tmp");
+        let write = (|| -> std::io::Result<()> {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(&tmp)?;
+                let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+                f.write_all(&data)?;
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::write(&tmp, &data)?;
+            }
+            std::fs::rename(&tmp, &path)
+        })();
+        if let Err(e) = write {
+            let _ = std::fs::remove_file(&tmp);
+            warn!("notifications: cannot persist cache {}: {e}", path.display());
+        }
+    }
+
+    /// Forgets notifications the user cleared in the desktop UI, and persists the result
+    /// so they do not reappear after a restart. Returns how many were removed.
+    pub fn clear_notifications(&self, keys: &[String]) -> usize {
+        if keys.is_empty() {
+            return 0;
+        }
+        let before = self.state.lock().unwrap().notifications.len();
+        self.update(|st| st.notifications.retain(|n| !keys.contains(&n.key)));
+        let removed = before.saturating_sub(self.state.lock().unwrap().notifications.len());
+        self.persist_notifications();
+        removed
     }
 
     pub fn snapshot(&self) -> String {
@@ -180,8 +270,12 @@ impl StatusHub {
                     st.notifications.insert(0, entry);
                     st.notifications.truncate(MAX_NOTIFICATIONS);
                 });
+                self.persist_notifications();
             }
-            Some(2) => self.update(|st| st.notifications.retain(|x| x.key != key)),
+            Some(2) => {
+                self.update(|st| st.notifications.retain(|x| x.key != key));
+                self.persist_notifications();
+            }
             _ => {}
         }
     }

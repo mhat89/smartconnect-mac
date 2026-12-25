@@ -224,7 +224,9 @@ Status: 🟡
 The phone pushes its battery level and charging state, Wi-Fi and mobile signal, Bluetooth state,
 unread message count and wallpaper. The GTK app's *Phone* page and the Noctalia bar and panel show
 them, and `smartconnectd status` prints them as JSON (field reference in the
-[control socket API](control-socket-api.md#the-status-object)). They are kept in memory only. The
+[control socket API](control-socket-api.md#the-status-object)). They are kept in memory only,
+except the recent-notifications list, which is persisted to
+`<state dir>/notifications-cache.json` so it survives a restart. The
 wallpaper is saved to `$XDG_RUNTIME_DIR/smartconnectd/phone-wallpaper.jpg` (or `.png`).
 
 ## Clipboard

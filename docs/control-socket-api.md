@@ -10,7 +10,7 @@ that file changes.
 - [Command summary](#command-summary)
 - Commands: [`status`](#status) · [`subscribe`](#subscribe) · [`connect`](#connect) · [`disconnect`](#disconnect) ·
   [`pair`](#pair) · [`set_receive_dir`](#set_receive_dir) · [`watch`](#watch) (with [local events](#local-events-service--1)) · [`send`](#send) ·
-  [`reply`](#reply) · [`notif_mute`](#notif_mute) · [SMS commands](#sms-commands) · [Gallery commands](#gallery-commands)
+  [`reply`](#reply) · [`notif_mute`](#notif_mute) · [`notif_clear`](#notif_clear) · [SMS commands](#sms-commands) · [Gallery commands](#gallery-commands)
 - Objects: [the status object](#the-status-object) · [SMS objects](#sms-objects)
 - [Error messages](#error-messages)
 - [The stream host socket](#the-stream-host-socket) (`smartconnect-mirror --host`)
@@ -129,6 +129,7 @@ for line in watch:
 | [`send`](#send) | JSON | yes, except service 25 `cap` updates | `ok` + `message` |
 | [`reply`](#reply) | JSON | yes | `ok` + `message` |
 | [`notif_mute`](#notif_mute) | JSON | no | `ok` + `muted` |
+| [`notif_clear`](#notif_clear) | JSON | no | `ok` + `removed` |
 | [`sms_state`](#sms_state) | JSON | no | SMS snapshot |
 | [`sms_threads`](#sms_threads) | JSON | no (sync needs phone) | `ok` + `enabled` + `threads` |
 | [`sms_thread`](#sms_thread) | JSON | no (sync needs phone) | `ok` + `thread` + `messages` |
@@ -454,6 +455,19 @@ Every successful reply carries the whole list in `muted`. The GTK app and the No
 no list of their own: they show the latest `muted` they received, and take the package to mute from
 each notification's `pkg` in the [status object](#the-status-object).
 
+### `notif_clear`
+
+Forgets recent notifications the user cleared in the desktop UI, from both the status object's
+`notifications` and the persisted cache, so they do not reappear after a restart. (Dismissing a
+notification on the phone needs no command: its removal frame already drops the entry.)
+
+```
+→ {"cmd":"notif_clear","keys":["0|com.example.chat|7|null|10123"]}
+← {"ok":true,"removed":1}
+→ {"cmd":"notif_clear","key":"0|com.example.chat|7|null|10123"}    single key also accepted
+← {"ok":true,"removed":1}
+```
+
 ### SMS commands
 
 The phone's Messages service (service 204). Requests to the phone are fire-and-forget: each command
@@ -644,7 +658,7 @@ when unknown.
 | `pairingQr` | string or null | Path of the current pairing QR (SVG). Rewritten in place with every new token. |
 | `pcAddress` | string or null | This PC's address on the phone's network: the local address of the last verified phone connection. `null` until the first one; kept after a disconnect. The stream host and the phone display offer the phone WebRTC candidates on this address only (unless `SMARTCONNECT_ICE_ADDRESSES` is set). |
 | `phoneAddress` | string or null | The phone's IP address on the last verified connection (the WebSocket peer). `null` until the first one; kept after a disconnect. `smartconnect-fex fetch-app-icons` pulls the app icons from this address. |
-| `notifications` | array | Up to 30 recent phone notifications, newest first (see below). Kept in memory only. |
+| `notifications` | array | Up to 30 recent phone notifications, newest first (see below). Persisted to `<state dir>/notifications-cache.json` (owner-only) and restored at startup, so the list survives a restart; entries the user cleared with [`notif_clear`](#notif_clear) stay gone. |
 | `receiveDir` | string or null | Folder where file shares and clipboard file clips from the phone are saved. Default `~/Downloads/Smart Connect`; changed with [`set_receive_dir`](#set_receive_dir), `--receive-dir` or `SMARTCONNECT_RECEIVE_DIR`. Persisted in `<state dir>/receive-dir`. |
 | `recentFiles` | array | Up to 40 recently received files, newest first, across regular shares and clipboard clips (see below). Kept in memory only. |
 

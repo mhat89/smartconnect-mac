@@ -1049,6 +1049,17 @@ final class DaemonClient: ObservableObject {
         }
     }
 
+    /// Tell the daemon to forget cleared notifications too, so the persisted list
+    /// does not bring them back after a restart.
+    private func tellDaemonCleared(keys: [String]) {
+        guard !keys.isEmpty else { return }
+        Task {
+            guard let data = try? JSONSerialization.data(withJSONObject: ["cmd": "notif_clear", "keys": keys]),
+                  let line = String(data: data, encoding: .utf8) else { return }
+            _ = await request(line)
+        }
+    }
+
     /// Per-row clear: forget the entry everywhere it is listed from.
     func removeNote(key: String) {
         bridgeNotifications.removeAll { $0.key == key }
@@ -1062,10 +1073,12 @@ final class DaemonClient: ObservableObject {
             ringingCall = nil
         }
         UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [key])
+        tellDaemonCleared(keys: [key])
     }
 
     /// Drop everything in the "Earlier" section.
     func removeAllHandled() {
+        let cleared = Array(handledKeys)
         for key in handledKeys {
             hiddenKeys.insert(key)
             NotificationBannerController.shared.remove(key: key)
@@ -1073,6 +1086,7 @@ final class DaemonClient: ObservableObject {
         }
         bridgeNotifications.removeAll { handledKeys.contains($0.key) }
         handledKeys.removeAll()
+        tellDaemonCleared(keys: cleared)
     }
 
     func start() {
