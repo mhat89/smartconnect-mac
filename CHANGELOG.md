@@ -10,6 +10,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The READM
 
 ### Added
 
+- macOS Mobile Desktop now opens in true fullscreen — one full screen with the Dock and menu
+  bar hidden — with a floating button in the top-right corner to exit and re-enter fullscreen
+  (the button is available in every stream window). Ported from the smart-connect-mac-mod fork.
 - macOS Cast to TV: the Phone page's **Cast to TV** button launches the external MirrorCast app
   (DLNA screen mirroring to smart TVs) if installed, mirroring the Linux app's
   gnome-network-displays launcher — macOS has no Miracast sender API, and MirrorCast's

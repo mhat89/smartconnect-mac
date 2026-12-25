@@ -11661,6 +11661,9 @@ final class StreamHost: NSObject, WKScriptMessageHandler, ObservableObject {
         let window = StreamWindow(session: s, frame: frame)
         s.attach(window: window, offer: offer)
         window.makeKeyAndOrderFront()
+        // Mobile desktop opens straight into fullscreen: the mirror is a whole other desktop, and
+        // the floating button in the page is the way back to a window.
+        if s.pkg == "desktop" { window.setFullscreen(true) }
         NSLog("SmartConnect: stream \(s.sid) (\(s.pkg)): new session, ICE filter \(filter.label)")
     }
 
@@ -11705,6 +11708,9 @@ final class StreamHost: NSObject, WKScriptMessageHandler, ObservableObject {
                 windowJs(session, ["kind": "offer", "sdp": offer])
             }
             pushDisplay(session)
+            // Tells the page its floating Fullscreen button is live: a real stream window backs it,
+            // unlike the webcam preview which loads this same page.
+            windowJs(session, ["kind": "fullscreen", "on": false, "supported": true])
         case "answer":
             if let sdp = body["sdp"] as? String { sendAnswer(session, sdp: sdp) }
         case "dbg":
@@ -11723,6 +11729,10 @@ final class StreamHost: NSObject, WKScriptMessageHandler, ObservableObject {
             }
         case "mods":
             if let held = body["held"] as? [[String: Any]] { session.noteMods(held) }
+        case "fullscreen":
+            // The floating button in the page asked to enter/leave desktop fullscreen.
+            NSLog("SmartConnect: stream \(session.sid): page asked fullscreen \(body["on"] ?? "-")")
+            session.window?.setFullscreen(body["on"] as? Bool ?? false)
         case "gone":
             // ICE failed or the page could not answer the offer: end the session with the phone.
             NSLog("SmartConnect: stream \(session.sid): page reported failure: \(body["err"] ?? "-")")
@@ -11957,6 +11967,12 @@ final class StreamWindow: NSObject, NSWindowDelegate, WKScriptMessageHandler {
     let session: StreamSession
     private(set) var window: NSWindow?
     private(set) var webView: WKWebView?
+    /// True between `windowWillEnterFullScreen` and `windowDidExitFullScreen`; the transition is
+    /// asynchronous, so this is the only honest answer to "are we fullscreen right now".
+    private var inFullScreen = false
+    /// App-wide options from before fullscreen, restored on the way out.
+    private var restorePresentation: NSApplication.PresentationOptions?
+    var isFullscreen: Bool { inFullScreen }
     var title: String {
         didSet { window?.title = title }
     }
@@ -11967,6 +11983,9 @@ final class StreamWindow: NSObject, NSWindowDelegate, WKScriptMessageHandler {
     /// the phone rotates or resizes an app mid-session. 2 % slack avoids churn on rounding.
     func applyVideoSize(w: Int, h: Int) {
         guard let window, w > 0, h > 0 else { return }
+        // A rotated phone must not yank the window out of fullscreen: the user asked for one full
+        // screen, and `cover` already crops whatever no longer matches.
+        guard !isFullscreen else { return }
         let aspect = Double(h) / Double(w)
         let content = window.contentView?.bounds.size ?? window.frame.size
         let currentAspect = content.height / Double(max(content.width, 1))
@@ -12012,6 +12031,12 @@ final class StreamWindow: NSObject, NSWindowDelegate, WKScriptMessageHandler {
             let window = NSWindow(contentRect: frame,
                                   styleMask: [.titled, .closable, .miniaturizable, .resizable],
                                   backing: .buffered, defer: false)
+            // This app is `.accessory` (LSUIElement) unless "Show SmartConnect in the Dock" is on,
+            // and for such an app AppKit leaves `collectionBehavior` at 0 and then *silently
+            // ignores* `toggleFullScreen(_:)` — the click did nothing at all. Opting the window
+            // into `.fullScreenPrimary` is what makes the call land, and with it the kiosk
+            // presentation options below.
+            window.collectionBehavior.insert(.fullScreenPrimary)
             window.title = title
             window.isReleasedWhenClosed = false
             window.delegate = self
@@ -12036,8 +12061,36 @@ final class StreamWindow: NSObject, NSWindowDelegate, WKScriptMessageHandler {
         title = t
     }
 
+    /// Desktop mode's "one full screen" switch, driven by the page's floating button.
+    ///
+    /// This is AppKit's own fullscreen, not a borderless window pinned over the screen. The
+    /// borderless version looked right but did nothing about the Dock and menu bar:
+    /// `.hideDock`/`.hideMenuBar` are only honoured while the app is actually in fullscreen mode,
+    /// so both stayed on screen and the menu bar came back on every hover. The transition is
+    /// asynchronous — the real state changes are in the delegate callbacks below.
+    func setFullscreen(_ on: Bool) {
+        guard let window else { return }
+        guard inFullScreen != on else {
+            pushFullscreenState(on) // keep the page's button in step with the real state
+            return
+        }
+        window.toggleFullScreen(nil)
+    }
+
+    /// Keeps the page's button glyph in step with the window (it toggles optimistically, so a
+    /// refusal on this side — e.g. a headless session — would otherwise leave it inverted).
+    private func pushFullscreenState(_ on: Bool) {
+        guard let view = webView,
+              let data = try? JSONSerialization.data(withJSONObject: ["kind": "fullscreen", "on": on]),
+              let text = String(data: data, encoding: .utf8) else { return }
+        view.evaluateJavaScript("window.fromHost && window.fromHost(\(text))")
+    }
+
     /// Window-level teardown only (no phone traffic — the close decision lives in the session).
     func closeWindowOnly() {
+        // Closing from fullscreen must put the menu bar and Dock back: they are app-wide options
+        // and would otherwise stay hidden with no window left to toggle them from.
+        if inFullScreen { NSApp.presentationOptions = restorePresentation ?? [] }
         window?.close()
         window = nil
         webView = nil
@@ -12051,6 +12104,41 @@ final class StreamWindow: NSObject, NSWindowDelegate, WKScriptMessageHandler {
             StreamHost.shared.userClosedStream(s)
         }
     }
+
+    // NSWindowDelegate — fullscreen transitions (they run without a Space of their own here:
+    // `toggleFullScreen` gives the window one, but the options below are what actually hide
+    // the Dock and the menu bar).
+
+    /// AppKit asks this while entering fullscreen and honours the answer. `.fullScreen` is what
+    /// makes the other two stick — without it the app is not "in fullscreen mode" and the Dock
+    /// and menu bar ignore the request entirely.
+    func window(_ window: NSWindow,
+                willUseFullScreenPresentationOptions proposedOptions: NSApplication.PresentationOptions)
+        -> NSApplication.PresentationOptions {
+        Self.kioskPresentationOptions
+    }
+
+    func windowWillEnterFullScreen(_ notification: Notification) {
+        inFullScreen = true
+        restorePresentation = NSApp.presentationOptions
+        NSApp.presentationOptions = Self.kioskPresentationOptions
+        NSLog("SmartConnect: stream \(session.sid) (\(session.pkg)): fullscreen on")
+        pushFullscreenState(true)
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        inFullScreen = false
+        NSApp.presentationOptions = restorePresentation ?? []
+        restorePresentation = nil
+        NSLog("SmartConnect: stream \(session.sid) (\(session.pkg)): fullscreen off")
+        pushFullscreenState(false)
+    }
+
+    /// `.hideMenuBar`/`.hideDock` rather than the `.autoHide*` flavours: the menu bar must not
+    /// slide back when the pointer reaches the top edge. The two pairs are mutually exclusive
+    /// (AppKit raises on a set that mixes them), so only the hide variants appear here.
+    private static let kioskPresentationOptions: NSApplication.PresentationOptions =
+        [.fullScreen, .hideDock, .hideMenuBar]
 
     // WKScriptMessageHandler — the page posts here; forward to the host.
 
@@ -12085,13 +12173,30 @@ enum StreamPage {
         <style>
           html,body { margin:0; height:100%; background:#000; overflow:hidden;
                       user-select:none; -webkit-user-select:none; }
-          video { width:100%; height:100%; object-fit:contain; display:block; }
+          /* `cover` fills the window edge to edge, cropping the overflow: the desktop mirror used
+             to render letterboxed (black bars left/right) because `contain` fitted the whole
+             picture inside a window of a different aspect. The window is aspect-fitted in normal
+             mode, so cover and contain are identical there — only a fullscreen window crops. */
+          video { width:100%; height:100%; object-fit:cover; display:block; }
           #status { position:absolute; inset:0; display:flex; align-items:center; justify-content:center;
                     color:#888; font:13px -apple-system, sans-serif; letter-spacing:.06em; }
+          /* Fullscreen toggle: floats over the video, fades out while the pointer rests and
+             reappears on any movement (the only way out once the menu bar and Dock are hidden).
+             Hidden until the host confirms it drives a real window — the webcam preview loads
+             this same page and has no fullscreen to offer. */
+          #fs { display:none; position:absolute; right:14px; top:12px; width:32px; height:32px; padding:0;
+                border:0; border-radius:8px; background:rgba(28,28,30,.62); color:#fff;
+                font:15px -apple-system, sans-serif; line-height:1; cursor:pointer;
+                align-items:center; justify-content:center;
+                opacity:0; transition:opacity .2s ease;
+                -webkit-backdrop-filter:blur(8px); backdrop-filter:blur(8px); }
+          #fs.on { display:flex; }
+          #fs.on.show { opacity:1; }
         </style></head>
         <body>
           <video id="v" autoplay muted playsinline></video>
           <div id="status">Connecting to phone…</div>
+          <button id="fs" title="Fullscreen">⤢</button>
           <script>
             'use strict';
             const video = document.getElementById('v');
@@ -12143,7 +12248,39 @@ enum StreamPage {
               if (msg.kind === 'offer') startAnswer(msg.sdp);
               else if (msg.kind === 'candidate') addRemoteCandidate(msg);
               else if (msg.kind === 'display') displayId = msg.displayId;
+              else if (msg.kind === 'fullscreen') {
+                if (msg.supported) enableFsUI();
+                setFsUI(!!msg.on);
+              }
             };
+
+            // --- fullscreen: the page owns the button, the host owns the window. Declared before
+            // the `ready` post so the host's answer can never arrive while the state is still in
+            // its temporal dead zone.
+            const fsBtn = document.getElementById('fs');
+            let fsOn = false, fsTimer = null;
+            function setFsUI(on) {
+              fsOn = on;
+              fsBtn.textContent = on ? '⤡' : '⤢';
+              fsBtn.title = on ? 'Exit fullscreen' : 'Fullscreen';
+              showFs();
+            }
+            function showFs() {
+              if (!fsBtn.classList.contains('on')) return;
+              fsBtn.classList.add('show');
+              clearTimeout(fsTimer);
+              fsTimer = setTimeout(() => fsBtn.classList.remove('show'), 2500);
+            }
+            fsBtn.addEventListener('click', (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setFsUI(!fsOn);
+              post({kind: 'fullscreen', on: fsOn});
+            });
+            // Any pointer movement over the video brings the button back for a few seconds.
+            window.addEventListener('pointermove', showFs);
+            // The button stays invisible until the host says it drives a real window.
+            function enableFsUI() { fsBtn.classList.add('on'); }
 
             post({kind: 'ready'});
 
@@ -12161,8 +12298,11 @@ enum StreamPage {
             function framed(e) {
               if (!video.videoWidth) return null;
               const r = video.getBoundingClientRect();
-              const dw = Math.min(r.width, r.height * video.videoWidth / video.videoHeight);
-              const dh = Math.min(r.height, r.width * video.videoHeight / video.videoWidth);
+              // Mirrors `object-fit: cover` — the video is scaled up until it covers the box, so
+              // the overflow (cropped edges) pushes the origin negative; `contain` would use
+              // min()/grow the offsets instead.
+              const dw = Math.max(r.width, r.height * video.videoWidth / video.videoHeight);
+              const dh = Math.max(r.height, r.width * video.videoHeight / video.videoWidth);
               const ox = (r.width - dw) / 2, oy = (r.height - dh) / 2;
               const x = Math.round((e.clientX - r.left - ox) * video.videoWidth / dw);
               const y = Math.round((e.clientY - r.top - oy) * video.videoHeight / dh);

@@ -162,7 +162,7 @@ of the phone app may behave differently. See [known limitations](#known-limitati
 | Games / TV apps / Apps sections | ✅ | The app grid is grouped like the phone's own app-stream picker. See [Streams](#streams). |
 | Real app icons | ✅ | Downloaded from the phone and cached under `~/Library/Caches/SmartConnect/app-icons`. |
 | Running streams list with Close | ✅ | Streams started from the phone (tile taps) and from the Mac appear in the same list. |
-| Mobile desktop (Ready For) | 🟡 | Choose **Desktop** on Home or in the menu-bar panel. |
+| Mobile desktop (Ready For) | 🟡 | Choose **Desktop** on Home or in the menu-bar panel. Opens straight into fullscreen (Dock and menu bar hidden); the floating button at the top-right corner exits/re-enters fullscreen. |
 
 **Phone feature tiles**
 
