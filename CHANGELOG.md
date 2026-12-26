@@ -10,6 +10,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The READM
 
 ### Added
 
+- macOS Phone-to-Mac media audio: the Phone page's **Phone Audio** button launches/stops the
+  external mini-speakers `bt_a2dp_sink` daemon, making this Mac a Bluetooth A2DP speaker for
+  the phone's media sound (one-time `enable-bt-sink.sh` from that project required; Smart
+  Connect's own audio handshake is still uncaptured).
 - macOS Mobile Desktop now opens in true fullscreen — one full screen with the Dock and menu
   bar hidden — with a floating button in the top-right corner to exit and re-enter fullscreen
   (the button is available in every stream window). Ported from the smart-connect-mac-mod fork.

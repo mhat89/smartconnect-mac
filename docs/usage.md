@@ -562,6 +562,18 @@ main screen; push the pointer into it to enter, push back past the shared edge (
 helper CLI built from the same logic (`smartconnect-mac-helper cross-control`) remains available
 for manual use. Status: 🟡 implemented, awaiting device verification.
 
+**Phone audio to this Mac (macOS):** the Phone page's **Phone Audio** button launches/stops the
+external [mini-speakers](https://github.com/nathanblatter/mini-speakers) `bt_a2dp_sink` daemon,
+which turns this Mac into a Bluetooth A2DP speaker for the phone's media sound (Smart Connect
+streams are video-only; its phone-audio handshake has not been captured yet). One-time setup is
+in that project's README: build it (`make`), run `./enable-bt-sink.sh` once (sudo — this
+disables this Mac's own Bluetooth audio output while active; `disable-bt-sink.sh` restores it),
+then toggle **Phone Audio** here, connect the phone to this Mac in its Bluetooth settings, and
+select the Mac as media output. If the Media audio toggle does not appear on the phone, forget
+the Mac there and re-pair while the sink is running so Android re-reads its SDP records. The
+binary is resolved from `$SMARTCONNECT_SPEAKER_BIN`, `~/mini-speakers/bt_a2dp_sink`, the usual
+Homebrew bin dirs, then `$PATH`; its log is `~/Library/Logs/SmartConnect/bt-a2dp-sink.log`.
+
 **Cast to TV (macOS):** the Phone page's **Cast to TV** button launches the external
 [MirrorCast](https://github.com/greensteindesign/mirrorcast-macos) app if it is installed
 (`/Applications/MirrorCast.app`, `~/Applications/MirrorCast.app`, a `MirrorCast` binary on

@@ -3769,6 +3769,99 @@ enum CastLauncher {
     }
 }
 
+// MARK: - Phone audio to this Mac (external mini-speakers launch)
+//
+// macOS cannot be a Bluetooth A2DP sink, and Smart Connect's phone-audio handshake
+// was never captured, so media audio cannot ride the Smart Connect stream today.
+// The external mini-speakers daemon (github.com/nathanblatter/mini-speakers, MIT)
+// turns this Mac into an A2DP sink speaker instead: after its one-time
+// `enable-bt-sink.sh` (sudo; disables this Mac's own Bluetooth audio output while
+// active), Android can select the Mac as its media output. Like Cast to TV, the
+// binary is launched — user-built and never bundled: `$SMARTCONNECT_SPEAKER_BIN`,
+// else ~/mini-speakers/bt_a2dp_sink, else `bt_a2dp_sink` on `$PATH`.
+enum SpeakerLauncher {
+    /// `$SMARTCONNECT_SPEAKER_BIN`, else the usual clone locations, else `$PATH`.
+    static func resolve() -> URL? {
+        if let env = ProcessInfo.processInfo.environment["SMARTCONNECT_SPEAKER_BIN"], !env.isEmpty {
+            let url = URL(fileURLWithPath: env)
+            if FileManager.default.isExecutableFile(atPath: url.path) { return url }
+        }
+        let home = NSHomeDirectory()
+        for candidate in ["\(home)/mini-speakers/bt_a2dp_sink", "/usr/local/bin/bt_a2dp_sink", "/opt/homebrew/bin/bt_a2dp_sink"] {
+            if FileManager.default.isExecutableFile(atPath: candidate) {
+                return URL(fileURLWithPath: candidate)
+            }
+        }
+        let pathEnv = ProcessInfo.processInfo.environment["PATH"] ?? "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
+        for dir in pathEnv.split(separator: ":") {
+            let url = URL(fileURLWithPath: String(dir)).appendingPathComponent("bt_a2dp_sink")
+            if FileManager.default.isExecutableFile(atPath: url.path) { return url }
+        }
+        return nil
+    }
+
+    static func isRunning() -> Bool {
+        guard let bin = resolve() else { return false }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        p.arguments = ["-f", bin.path]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        do {
+            try p.run()
+            p.waitUntilExit()
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            return !(String(data: data, encoding: .utf8) ?? "").isEmpty
+        } catch {
+            return false
+        }
+    }
+
+    /// Starts the sink if stopped, stops it if running. Returns a status line for the UI.
+    /// Synchronous (launches + a short settle check) — call off the main actor.
+    static func toggle() -> String {
+        if isRunning() {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+            if let bin = resolve() {
+                p.arguments = ["-f", bin.path]
+            } else {
+                p.arguments = ["-f", "bt_a2dp_sink"]
+            }
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            try? p.run()
+            p.waitUntilExit()
+            return "Phone audio sink stopped (this Mac's Bluetooth audio output is still disabled until you run mini-speakers' disable-bt-sink.sh)."
+        }
+        guard let bin = resolve() else {
+            return "mini-speakers sink not found. Clone https://github.com/nathanblatter/mini-speakers, run `make`, run `./enable-bt-sink.sh` once (sudo), then try again — or set SMARTCONNECT_SPEAKER_BIN."
+        }
+        let logDir = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Logs/SmartConnect")
+        try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+        let logURL = logDir.appendingPathComponent("bt-a2dp-sink.log")
+        guard let log = try? FileHandle(forWritingTo: logURL) else {
+            return "Couldn't open \(logURL.path) for the sink log."
+        }
+        log.seekToEndOfFile()
+        let p = Process()
+        p.executableURL = bin
+        p.standardOutput = log
+        p.standardError = log
+        do {
+            try p.run()
+        } catch {
+            return "Couldn't launch \(bin.path): \(error.localizedDescription)"
+        }
+        Thread.sleep(forTimeInterval: 1.2)
+        if isRunning() {
+            return "Phone audio sink running — on the phone, connect to this Mac in Bluetooth settings and select it as media output. (This Mac's own Bluetooth audio output is disabled while the sink runs.)"
+        }
+        return "The sink exited immediately — see ~/Library/Logs/SmartConnect/bt-a2dp-sink.log (did the one-time enable-bt-sink.sh run?)."
+    }
+}
+
 // MARK: - Cross Control (in-app, edge-triggered pointer/keyboard sharing)
 //
 // Runs in this process (not the `smartconnect-mac-helper` binary): the Accessibility
@@ -7429,6 +7522,7 @@ struct PhoneView: View {
     private var cc: CrossControlController { _cc.wrappedValue }
     fileprivate var _showPairing: State<Bool> = State(initialValue: false)
     @State private var castRunning = false
+    @State private var speakerRunning = false
 
     var body: some View {
         ScrollView {
@@ -7513,6 +7607,19 @@ struct PhoneView: View {
                     }
                     .help("Mirror this Mac's screen to a smart TV via MirrorCast (DLNA); installs separately")
                     .onAppear { castRunning = CastLauncher.isRunning }
+                    // Phone audio: launches the external mini-speakers A2DP sink so the
+                    // phone's media sound plays on this Mac (see SpeakerLauncher).
+                    Button {
+                        Task {
+                            daemon.lastMessage = await Task.detached { SpeakerLauncher.toggle() }.value
+                            speakerRunning = SpeakerLauncher.isRunning()
+                        }
+                    } label: {
+                        Label(speakerRunning ? "Phone Audio On" : "Phone Audio",
+                              systemImage: speakerRunning ? "speaker.wave.2.fill" : "speaker.wave.2")
+                    }
+                    .help("Play the phone's media audio on this Mac via the mini-speakers Bluetooth sink (one-time setup in its README)")
+                    .onAppear { speakerRunning = SpeakerLauncher.isRunning() }
                     // Cross Control: same toggle the Windows app shows. Push the pointer
                     // into the right screen edge to take over the phone, push back (or
                     // Ctrl+Alt+Esc) to return. Needs Accessibility permission.
