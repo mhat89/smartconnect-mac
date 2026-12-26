@@ -3777,15 +3777,18 @@ enum CastLauncher {
 // turns this Mac into an A2DP sink speaker instead: after its one-time
 // `enable-bt-sink.sh` (sudo; disables this Mac's own Bluetooth audio output while
 // active), Android can select the Mac as its media output. Like Cast to TV, the
-// binary is launched — user-built and never bundled: `$SMARTCONNECT_SPEAKER_BIN`,
+// binary is launched, never copied in as source: `$SMARTCONNECT_SPEAKER_BIN`,
 // else ~/mini-speakers/bt_a2dp_sink, else `bt_a2dp_sink` on `$PATH`.
 enum SpeakerLauncher {
-    /// `$SMARTCONNECT_SPEAKER_BIN`, else the usual clone locations, else `$PATH`.
+    /// `$SMARTCONNECT_SPEAKER_BIN`, else the copy bundled in this app (built when the
+    /// build machine had ffmpeg), else the usual clone locations, else `$PATH`.
     static func resolve() -> URL? {
         if let env = ProcessInfo.processInfo.environment["SMARTCONNECT_SPEAKER_BIN"], !env.isEmpty {
             let url = URL(fileURLWithPath: env)
             if FileManager.default.isExecutableFile(atPath: url.path) { return url }
         }
+        let bundled = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/bt_a2dp_sink")
+        if FileManager.default.isExecutableFile(atPath: bundled.path) { return bundled }
         let home = NSHomeDirectory()
         for candidate in ["\(home)/mini-speakers/bt_a2dp_sink", "/usr/local/bin/bt_a2dp_sink", "/opt/homebrew/bin/bt_a2dp_sink"] {
             if FileManager.default.isExecutableFile(atPath: candidate) {
@@ -3858,7 +3861,7 @@ enum SpeakerLauncher {
         if isRunning() {
             return "Phone audio sink running — on the phone, connect to this Mac in Bluetooth settings and select it as media output. (This Mac's own Bluetooth audio output is disabled while the sink runs.)"
         }
-        return "The sink exited immediately — see ~/Library/Logs/SmartConnect/bt-a2dp-sink.log (did the one-time enable-bt-sink.sh run?)."
+        return "The sink exited immediately — see ~/Library/Logs/SmartConnect/bt-a2dp-sink.log (did the one-time enable-bt-sink.sh run? is ffmpeg installed — brew install ffmpeg?)."
     }
 }
 
@@ -3954,7 +3957,7 @@ final class CrossControlController: ObservableObject {
     func start() {
         guard !started else { return }
         started = true
-        refreshTrust(prompt: false)
+        _ = refreshTrust(prompt: false)
         connectWatch()
         let tick = DispatchSource.makeTimerSource(queue: .main)
         tick.schedule(deadline: .now() + 0.05, repeating: 0.05)

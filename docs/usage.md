@@ -571,8 +571,11 @@ disables this Mac's own Bluetooth audio output while active; `disable-bt-sink.sh
 then toggle **Phone Audio** here, connect the phone to this Mac in its Bluetooth settings, and
 select the Mac as media output. If the Media audio toggle does not appear on the phone, forget
 the Mac there and re-pair while the sink is running so Android re-reads its SDP records. The
-binary is resolved from `$SMARTCONNECT_SPEAKER_BIN`, `~/mini-speakers/bt_a2dp_sink`, the usual
-Homebrew bin dirs, then `$PATH`; its log is `~/Library/Logs/SmartConnect/bt-a2dp-sink.log`.
+binary is resolved from `$SMARTCONNECT_SPEAKER_BIN`, the copy bundled in the app (present when
+the app was built on a machine with ffmpeg), `~/mini-speakers/bt_a2dp_sink`, the usual Homebrew
+bin dirs, then `$PATH`; its log is `~/Library/Logs/SmartConnect/bt-a2dp-sink.log`. The bundled
+binary links ffmpeg's libraries dynamically, so `brew install ffmpeg` is needed at runtime too;
+the enable/disable scripts ship inside the app bundle under `Contents/Resources/mini-speakers/`.
 
 **Cast to TV (macOS):** the Phone page's **Cast to TV** button launches the external
 [MirrorCast](https://github.com/greensteindesign/mirrorcast-macos) app if it is installed

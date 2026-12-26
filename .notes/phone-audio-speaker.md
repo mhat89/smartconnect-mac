@@ -40,6 +40,24 @@ On the phone, a previously paired Mac may need **Forget + re-pair** while the si
 running so Android re-reads the SDP records and shows the Media audio toggle
 (cached services from before the sink existed hide it).
 
+## Bundled build (later addition)
+
+The sink binary now also ships inside the app bundle when the build machine has ffmpeg:
+
+- Sources vendored under `vendor/mini-speakers/` (MIT, upstream commit `763947f`),
+  with a `README.vendor.md` provenance note.
+- `macapp/build.sh` compiles `bt_a2dp_sink` per architecture only when that arch's
+  Homebrew ffmpeg libraries exist (`/opt/homebrew` for arm64, `/usr/local` for x86_64)
+  — same optional pattern as the GStreamer webcam helper — copies it to
+  `Contents/MacOS/bt_a2dp_sink`, signs it nested, and bundles the enable/disable
+  scripts + LICENSE under `Contents/Resources/mini-speakers/`.
+- `SpeakerLauncher.resolve()` prefers `$SMARTCONNECT_SPEAKER_BIN`, then the bundled
+  binary, then a user clone on disk / `$PATH`. The binary still links ffmpeg's
+  libavcodec/libavutil/libswresample dynamically, so the receiving Mac needs
+  `brew install ffmpeg` at runtime; the toggle's failure message says so.
+- The one-time `enable-bt-sink.sh` (sudo) is still a manual user step — the bundled
+  copy in Resources is there for convenience, the app does not run it.
+
 ## Verification
 
 - mini-speakers builds on this Intel Mac (macOS 15.8.5; its Makefile's Homebrew paths
@@ -47,5 +65,7 @@ running so Android re-reads the SDP records and shows the Media audio toggle
   A2DP/AVRCP, and a Motorola phone streams media audio to it (AVDTP START, RTP packets,
   AVRCP now-playing) — author-verified set was iPhone/Switch on macOS 27, Android now
   also confirmed working here.
+- `macapp/build.sh --arch x86_64 --install` builds `bt_a2dp_sink`, bundles and signs
+  it (verified in `/Applications/SmartConnect.app`), app launches clean.
 - SmartConnect button: implemented; final click-through check by the user.
-- Status: 🟡 integrated as external launch.
+- Status: 🟡 integrated as external launch, now also bundled when built with ffmpeg.

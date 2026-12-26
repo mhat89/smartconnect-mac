@@ -155,7 +155,7 @@ fi
 
 build_arch() {
     local arch="$1"
-    local triple app_dir app appex webcam_bin
+    local triple app_dir app appex webcam_bin speaker_bin brew_prefix
     triple="$(rust_target_for "$arch")"
     app_dir="$BUILD_DIR/$arch"
     app="$app_dir/$APP_NAME.app"
@@ -188,6 +188,31 @@ build_arch() {
         echo "==> skipping smartconnect-webcam for $arch: GStreamer not found (install gstreamer-1.0-devel-*.pkg or brew install gstreamer libnice-gstreamer)"
     fi
 
+    # Phone-audio A2DP sink (vendored mini-speakers, MIT): built only when this arch's
+    # Homebrew ffmpeg libraries are present, like the webcam helper above. The binary
+    # links libavcodec/libavutil/libswresample dynamically, so the receiving Mac needs
+    # ffmpeg installed at runtime too (brew install ffmpeg); the app says so when the
+    # sink exits immediately. Cross-arch builds skip when that arch's prefix is absent.
+    speaker_bin=0
+    if [ "$arch" = "arm64" ]; then brew_prefix="/opt/homebrew"; else brew_prefix="/usr/local"; fi
+    if [ -e "$brew_prefix/lib/libavcodec.dylib" ] && [ -f "$ROOT/vendor/mini-speakers/bt_a2dp_sink.m" ]; then
+        echo "==> building bt_a2dp_sink (mini-speakers) for $arch"
+        mkdir -p "$app_dir"
+        if clang -arch "$arch" -O2 -fobjc-arc \
+            -I"$brew_prefix/include" -I"$ROOT/vendor/mini-speakers" \
+            -o "$app_dir/bt_a2dp_sink" "$ROOT/vendor/mini-speakers/bt_a2dp_sink.m" \
+            -framework Foundation -framework IOBluetooth -framework CoreBluetooth \
+            -framework AudioToolbox -framework CoreAudio -framework IOKit \
+            -L"$brew_prefix/lib" -Wl,-rpath,"$brew_prefix/lib" \
+            -lavcodec -lavutil -lswresample -lpthread; then
+            speaker_bin=1
+        else
+            echo "warning: bt_a2dp_sink skipped for $arch (ffmpeg libraries for that architecture not available?)" >&2
+        fi
+    else
+        echo "==> skipping bt_a2dp_sink for $arch: ffmpeg not found under $brew_prefix (brew install ffmpeg)"
+    fi
+
     mkdir -p "$app_dir"
     echo "==> building Swift helper for $arch"
     build_swift "$arch" "$app_dir/smartconnect-mac-helper" \
@@ -218,11 +243,18 @@ build_arch() {
     if [ "$webcam_bin" = 1 ]; then
         cp "target/$triple/release/smartconnect-webcam" "$app/Contents/MacOS/smartconnect-webcam"
     fi
+    if [ "$speaker_bin" = 1 ]; then
+        cp "$app_dir/bt_a2dp_sink" "$app/Contents/MacOS/bt_a2dp_sink"
+    fi
     cp "$app_dir/smartconnect-mac-helper" "$app/Contents/MacOS/smartconnect-mac-helper"
     chmod +x "$app/Contents/MacOS/"*
     cp macapp/Info.plist "$app/Contents/Info.plist"
     cp macapp/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
     cp macapp/MenuBarIcon.png macapp/MenuBarIcon@2x.png "$app/Contents/Resources/"
+    # mini-speakers one-time enable/disable scripts (Phone Audio), with its MIT license.
+    mkdir -p "$app/Contents/Resources/mini-speakers"
+    cp vendor/mini-speakers/enable-bt-sink.sh vendor/mini-speakers/disable-bt-sink.sh \
+       vendor/mini-speakers/LICENSE "$app/Contents/Resources/mini-speakers/"
     printf 'APPL????' > "$app/Contents/PkgInfo"
 
     cp "$app_dir/$APPEX_NAME" "$appex/Contents/MacOS/$APPEX_NAME"
@@ -238,6 +270,9 @@ build_arch() {
     codesign --force --sign - --identifier "$BUNDLE_ID.files" "$app/Contents/MacOS/smartconnect-files"
     if [ "$webcam_bin" = 1 ]; then
         codesign --force --sign - --identifier "$BUNDLE_ID.webcam" "$app/Contents/MacOS/smartconnect-webcam"
+    fi
+    if [ "$speaker_bin" = 1 ]; then
+        codesign --force --sign - --identifier "$BUNDLE_ID.speaker" "$app/Contents/MacOS/bt_a2dp_sink"
     fi
     codesign --force --sign - --identifier "$BUNDLE_ID.share" \
         --entitlements "$ROOT/macapp/ShareExtension.entitlements" \
