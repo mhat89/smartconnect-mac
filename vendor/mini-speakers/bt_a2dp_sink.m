@@ -3106,6 +3106,24 @@ int main(int argc, const char *argv[]) {
             rec = [IOBluetoothSDPServiceRecord publishedServiceRecordWithDictionary:sdpDict];
             if (!rec) {
                 logmsg(@"Publish attempt %d failed, retrying...", attempt + 1);
+                if (attempt == 2) {
+                    // Local patch (smart-connect-mac): on this Mac, publishing consistently
+                    // fails while a classic ACL to the phone is already up (the Smart Connect
+                    // BLE/HFP path keeps it connected), and succeeds when the sink starts
+                    // before the phone connects. Drop classic connections (not HID) so
+                    // bluetoothd releases PSM 0x0019, then keep retrying; the phone reconnects
+                    // its media profile to the published sink on its own. Note: isConnected
+                    // reflects open profile channels, not the raw ACL, so close every paired
+                    // non-HID device unconditionally.
+                    for (IOBluetoothDevice *dev in [IOBluetoothDevice pairedDevices]) {
+                        if (dev.deviceClassMajor != 5) {
+                            logmsg(@"Closing existing ACL to \"%@\" (%@) so PSM 0x0019 can be published",
+                                   dev.name ?: @"?", dev.addressString ?: @"?");
+                            [dev closeConnection];
+                        }
+                    }
+                    usleep(2000000);
+                }
                 usleep(500000);
             }
         }

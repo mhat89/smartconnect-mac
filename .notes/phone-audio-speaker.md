@@ -67,5 +67,13 @@ The sink binary now also ships inside the app bundle when the build machine has 
   also confirmed working here.
 - `macapp/build.sh --arch x86_64 --install` builds `bt_a2dp_sink`, bundles and signs
   it (verified in `/Applications/SmartConnect.app`), app launches clean.
-- SmartConnect button: implemented; final click-through check by the user.
-- Status: 🟡 integrated as external launch, now also bundled when built with ffmpeg.
+- SmartConnect button: **verified on device** — toggling Phone Audio on publishes the
+  sink, the Motorola connects media audio and streams (44.1 kHz stereo, `START
+  accepted`), toggling off exits cleanly, and the next on publishes again (three
+  consecutive cycles in the log). One operational caveat found the hard way: if the
+  sink is ever SIGKILLed, its SDP record stays claimed in `bluetoothd` and every
+  later publish fails with result 402 until `bluetoothd` restarts (re-run
+  `enable-bt-sink.sh`); the app toggle stops it with SIGTERM, which removes the
+  records cleanly.
+- Status: ✅ integrated as external launch (bundled when built with ffmpeg),
+  verified with a real phone.
