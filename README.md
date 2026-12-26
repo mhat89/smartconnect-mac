@@ -99,7 +99,7 @@ and translucent material on earlier supported versions.
 | Menu bar | Settings |
 | --- | --- |
 | <img src="docs/img/menu-bar.webp" width="222" alt="Connected phone in the menu bar with six shortcuts, Webcam and Open Smart Connect"> | <img src="docs/img/settings.webp" width="410" alt="Settings showing launch at login, version 2.2.1, update checks and notification preferences"> |
-| Jump straight to **Send**, **SMS** or **Alerts**. **Open Smart Connect** brings back the main window. | [Choose a theme](#settings), change where shared files land or check for a new release. |
+| Jump straight to **Send**, **SMS** or **Alerts**, and toggle **Phone Audio** (media sound from the phone on this Mac) and **Cross Control** from the row under DND/Mirror. **Open Smart Connect** brings back the main window. | [Choose a theme](#settings), change where shared files land or check for a new release. |
 
 ## Feature status
 

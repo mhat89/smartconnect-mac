@@ -2962,6 +2962,9 @@ struct MenuContent: View {
     private var daemon: DaemonClient { _daemon.wrappedValue }
     fileprivate var _host: ObservedObject<StreamHost> = ObservedObject(wrappedValue: StreamHost.shared)
     private var host: StreamHost { _host.wrappedValue }
+    fileprivate var _cc: ObservedObject<CrossControlController> = ObservedObject(wrappedValue: CrossControlController.shared)
+    private var cc: CrossControlController { _cc.wrappedValue }
+    @State private var speakerRunning = false
     // The panel hosts the Phone (with the streaming controls), Messages and Notifications
     // sections directly (they used to be reachable only through the main window); the
     // full-sized pages stay there too.
@@ -3119,6 +3122,26 @@ struct MenuContent: View {
                     _section.wrappedValue = _section.wrappedValue == 2 ? 0 : 2
                 }
             }
+
+            // Second row, under the DND/Mirror row: Phone Audio (mini-speakers sink)
+            // and Cross Control toggles, mirroring the Phone page buttons.
+            HStack(spacing: 6) {
+                quickAction(icon: speakerRunning ? "speaker.wave.2.fill" : "speaker.wave.2",
+                            label: "Phone Audio", enabled: true, selected: speakerRunning) {
+                    Task {
+                        daemon.lastMessage = await Task.detached { SpeakerLauncher.toggle() }.value
+                        speakerRunning = SpeakerLauncher.isRunning()
+                    }
+                }
+                .help("Play the phone's media audio on this Mac (mini-speakers Bluetooth sink)")
+                quickAction(icon: cc.enabled ? "cursorarrow.rays" : "cursorarrow",
+                            label: "Cross Control", enabled: connected, selected: cc.enabled) {
+                    cc.setEnabled(!cc.enabled)
+                }
+                .help("Control the phone with this Mac's mouse/keyboard past the right screen edge (needs Accessibility permission)")
+                Spacer()
+            }
+            .onAppear { speakerRunning = SpeakerLauncher.isRunning() }
         }
         .padding(14)
         .background(
