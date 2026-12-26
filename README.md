@@ -141,7 +141,7 @@ of the phone app may behave differently. See [known limitations](#known-limitati
 
 | Feature | Status | Notes |
 |---|---|---|
-| Phone notifications with quick reply | ✅ | Reply directly from a floating banner, the menu-bar panel or the Notifications pane. Cards show the source app’s icon and the actions it supports. |
+| Phone notifications with quick reply | ✅ | Reply directly from a floating banner, the menu-bar panel or the Notifications pane. Cards show the source app’s icon and the actions it supports. The recent list is stored locally (`notifications-cache.json`) and survives app restarts. |
 | Copy OTP | ✅ | Smart Connect automatically copies recognised codes to the Mac clipboard and masks them in floating banners. See [Copy OTP](#copy-otp) for manual controls. |
 | Notification action buttons ("Mark as read", ...) | 🟡 | Sent to the phone through a short, windowless app-streaming session, as the Windows app does. |
 | Open a notification | 🟡 | **Open on Mac** launches a matching local app when available. Otherwise **Open on phone** forwards the request to the phone. |
@@ -162,7 +162,7 @@ of the phone app may behave differently. See [known limitations](#known-limitati
 | Games / TV apps / Apps sections | ✅ | The app grid is grouped like the phone's own app-stream picker. See [Streams](#streams). |
 | Real app icons | ✅ | Downloaded from the phone and cached under `~/Library/Caches/SmartConnect/app-icons`. |
 | Running streams list with Close | ✅ | Streams started from the phone (tile taps) and from the Mac appear in the same list. |
-| Mobile desktop (Ready For) | 🟡 | Choose **Desktop** on Home or in the menu-bar panel. Opens straight into fullscreen (Dock and menu bar hidden); the floating button at the top-right corner exits/re-enters fullscreen. |
+| Mobile desktop (Ready For) | ✅ | Choose **Desktop** on Home or in the menu-bar panel. Opens straight into fullscreen (Dock and menu bar hidden); the floating button at the top-right corner exits/re-enters fullscreen. If the phone streams below 1920×1080, the app asks it for a 1920×1080 desktop (svc 1 cmd 33). |
 
 **Phone feature tiles**
 
@@ -170,8 +170,8 @@ of the phone app may behave differently. See [known limitations](#known-limitati
 |---|---|---|
 | PC lock tile | ✅ | Locks the session through the helper (screen-lock state is streamed so the phone's tile updates). |
 | Hotspot tile | 🟡 | The phone starts a hotspot with PC-chosen credentials. |
-| Webcam tile (phone camera as a Mac camera) | ✅ | Start **Webcam** from the phone tile or menu-bar panel. Choose **OBS Virtual Camera** in FaceTime, Zoom or your browser, or use the in-app live preview (no OBS needed). The panel controls the lens, light and zoom. Video runs at 1280×720 at 30 fps, scaled to 1920×1080. Requires GStreamer, which can stay closed. See [webcam setup](docs/usage.md#phone-as-a-webcam). |
-| Cross Control (mouse/keyboard sharing) | 🟡 | Push the mouse past the right screen edge to control the phone; push back (or Ctrl+Alt+Esc) to return. Toggle it from the Phone page (or the phone's Cross Control tile). Needs Accessibility permission for SmartConnect (System Settings → Privacy & Security). |
+| Webcam tile (phone camera as a Mac camera) | ✅ | Start **Webcam** from the phone tile or menu-bar panel. Choose **OBS Virtual Camera** in FaceTime, Zoom or your browser, or use the in-app live preview (no OBS needed; JPEG preview defaults to the max encoder quality). The panel controls the lens, light and zoom. Video runs at 1280×720 at 30 fps, scaled to 1920×1080. Requires GStreamer, which can stay closed. See [webcam setup](docs/usage.md#phone-as-a-webcam). |
+| Cross Control (mouse/keyboard sharing) | ✅ | Push the mouse past the right screen edge to control the phone; push back (or Ctrl+Alt+Esc) to return. Toggle it from the Phone page (or the phone's Cross Control tile). Needs Accessibility permission for SmartConnect (System Settings → Privacy & Security). Verified on a real phone. |
 | Cast to TV | 🟡 | The Phone page's **Cast to TV** button launches the external MirrorCast app (DLNA mirroring to smart TVs; install it separately) — macOS has no Miracast sender API. |
 | Phone media audio to Mac speakers | ✅ | The Phone page's **Phone Audio** button launches the external mini-speakers A2DP sink so media sound plays on this Mac (one-time setup from that project; Smart Connect audio forwarding itself is not yet reverse-engineered). Verified with a Motorola phone, including toggle off/on cycles. |
 | Phone as a display | ❌ | Available only in the Linux project. |
@@ -180,7 +180,8 @@ of the phone app may behave differently. See [known limitations](#known-limitati
 
 ## Using Smart Connect
 
-[Streams](#streams) · [Copy OTP](#copy-otp) · [Calling](#calling) · [Settings](#settings) ·
+[Streams](#streams) · [Cross Control, Cast and phone audio](#cross-control-cast-and-phone-audio) ·
+[Copy OTP](#copy-otp) · [Calling](#calling) · [Settings](#settings) ·
 [Known limitations](#known-limitations) · [Documentation](#documentation)
 
 ### Streams
@@ -197,6 +198,36 @@ The launcher gets names and icons from the phone. **Refresh** requests a new lis
 Since the phone supplies no categories, the Mac groups games by studio and keywords such as
 “puzzle” and “chess”, and TV apps by streaming service or “tv” in the name. Everything else
 appears under **Apps**. Empty groups disappear and search covers all groups.
+
+**Desktop** opens in true fullscreen (the Dock and menu bar are hidden). A small floating
+button at the top-right corner — it fades out while the pointer rests and reappears on movement —
+exits and re-enters fullscreen. If the phone streams the desktop below 1920×1080, the app
+asks it for a 1920×1080 desktop resolution (`cmd 33`); you can also raise the phone's own
+desktop-resolution setting in Smart Connect on the phone.
+
+### Cross Control, Cast and phone audio
+
+- **Cross Control** — turn it on with the **Cross Control** toggle on the Phone page (or tap
+  the Cross Control tile on the phone). The first time, macOS asks for the Accessibility
+  permission for SmartConnect (the Phone page links to the setting). Then push the pointer
+  into the **right edge** of the screen: the phone's pointer appears, and your mouse and
+  keyboard drive the phone. Push back past the shared edge (nothing held down) or press
+  **Ctrl+Alt+Esc** to return to the Mac.
+- **Cast to TV** — the Phone page's **Cast to TV** button launches the external
+  [MirrorCast](https://github.com/greensteindesign/mirrorcast-macos) app if installed
+  (`$SMARTCONNECT_CAST_BIN`, `/Applications`, `~/Applications`, or `$PATH`) and quits it when
+  clicked again. macOS has no Miracast sender API, so MirrorCast mirrors to DLNA/UPnP smart
+  TVs instead; pick your TV in MirrorCast's own menu.
+- **Phone audio on this Mac** — the Phone page's **Phone Audio** button launches/stops the
+  bundled-or-installed mini-speakers A2DP sink, making this Mac a Bluetooth speaker for the
+  phone's media sound. One-time setup (from that project, scripts also ship inside the app
+  bundle under `Contents/Resources/mini-speakers/`): build it, run `./enable-bt-sink.sh` once
+  with `sudo`, and have ffmpeg installed. Then toggle **Phone Audio** on, connect the phone to
+  this Mac in its Bluetooth settings, and select the Mac as media output. If the Media audio
+  toggle does not appear on the phone, forget the Mac there and re-pair while the sink runs.
+  While the sink is enabled, this Mac's own Bluetooth audio output (AirPods etc.) is disabled;
+  `disable-bt-sink.sh` restores it. Always stop the sink via the toggle (**Ctrl+C** in a
+  terminal) — killing it forcibly can wedge the next publish until `bluetoothd` restarts.
 
 ### Copy OTP
 
@@ -287,7 +318,13 @@ state folder for details.
   the stream isn't paused while no app uses the camera (only the extension itself can see that).
 - **Receiving files and clipboard images or files** still needs testing on a real phone.
   Sending files to the phone and syncing clipboard text both ways have been verified.
-- **PC audio on the phone is not implemented.** Call audio rides Bluetooth HFP instead.
+- **Media audio does not ride the Smart Connect stream.** The phone-audio forwarding handshake
+  has never been captured on the wire, so streams are video-only here. Media sound can still
+  play on this Mac via the **Phone Audio** button (external mini-speakers A2DP sink, one-time
+  `sudo` setup — see above), and call audio rides Bluetooth HFP.
+- **Cast to TV is DLNA, not Miracast.** macOS has no Miracast sender API; the button launches
+  the external MirrorCast app, which pushes the screen to DLNA/UPnP TVs. TVs without an
+  AirPlay receiver and without DLNA media-player support will not appear.
 - **Messaging notifications show the app icon, not the sender's picture**, because the phone sends
   only its owner's picture for a chat.
 - **The Bluetooth LE wake can take a few retries** while the phone is far from the Mac, and the
@@ -309,9 +346,13 @@ state folder for details.
   phone then shows the phone's "install the PC camera driver" message. Each architecture's build
   includes the webcam helper when GStreamer development libraries for that architecture are
   available. Otherwise that build omits it.
+- The Phone Audio A2DP sink (`bt_a2dp_sink`, vendored from
+  [mini-speakers](https://github.com/nathanblatter/mini-speakers) under `vendor/mini-speakers/`)
+  is likewise built and bundled only when that architecture's Homebrew ffmpeg libraries are
+  present (`brew install ffmpeg`); it needs ffmpeg at runtime on the receiving Mac too.
 
 ```sh
-git clone https://github.com/jitunayak/smart-connect-mac.git
+git clone https://github.com/mhat89/smartconnect-mac.git
 cd smart-connect-mac
 ./macapp/build.sh --install     # builds the daemon + helper + app, copies to /Applications, launches
 ```
