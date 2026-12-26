@@ -15,5 +15,14 @@ scripts under `Contents/Resources/mini-speakers/`. The binary links ffmpeg's
 libavcodec/libavutil/libswresample dynamically, so a machine without ffmpeg needs
 `brew install ffmpeg` for the Phone Audio button to launch it.
 
+Local patch: `bt_a2dp_sink.m` retries publishing the A2DP SDP record for up to
+~15 s (30 × 500 ms) instead of exiting on the first failure.
+
+Operational note (verified on macOS 15.8.5): if the sink is ever SIGKILLed, its SDP
+record stays claimed inside `bluetoothd` and every later publish fails with
+"Failed to publish A2DP Sink SDP record on PSM 0x0019" until `bluetoothd` restarts
+(re-run upstream `enable-bt-sink.sh`). Stop the sink gracefully instead — SIGTERM
+(the app toggle, Ctrl+C in a terminal) removes its records cleanly.
+
 To update: copy the new upstream files over this directory (keep `LICENSE` and this
-note), rebuild, and re-verify on a device.
+note), re-apply the publish-retry patch, rebuild, and re-verify on a device.

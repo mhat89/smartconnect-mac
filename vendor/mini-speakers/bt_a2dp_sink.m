@@ -3097,7 +3097,18 @@ int main(int argc, const char *argv[]) {
             @"0311 - SupportedFeatures": sdpUint(2, 0x0001)
         };
 
-        IOBluetoothSDPServiceRecord *rec = [IOBluetoothSDPServiceRecord publishedServiceRecordWithDictionary:sdpDict];
+        // Local patch (smart-connect-mac): retry publishing for up to ~15 s.
+        // When spawned by a GUI app or launchd (not an interactive Terminal),
+        // the first attempt can race bluetoothd's SDP server readiness and
+        // return nil even though the same binary publishes fine seconds later.
+        IOBluetoothSDPServiceRecord *rec = nil;
+        for (int attempt = 0; attempt < 30 && !rec; attempt++) {
+            rec = [IOBluetoothSDPServiceRecord publishedServiceRecordWithDictionary:sdpDict];
+            if (!rec) {
+                logmsg(@"Publish attempt %d failed, retrying...", attempt + 1);
+                usleep(500000);
+            }
+        }
         if (!rec) {
             logmsg(@"ERROR: Failed to publish A2DP Sink SDP record on PSM 0x0019!");
             if (directPtr) direct_stereo_shutdown(directPtr);
