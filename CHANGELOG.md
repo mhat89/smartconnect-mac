@@ -10,8 +10,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The READM
 
 ### Added
 
-- macOS menu-bar panel: **Phone Audio** (speaker) and **Cross Control** toggles now sit in a
-  second row under the DND/Mirror quick actions, mirroring the Phone page buttons.
+- macOS menu-bar panel: **Phone Audio** (speaker), **Cross Control** and storage **Mount**
+  toggles now sit in a second row under the DND/Mirror quick actions, aligned to its columns;
+  the storage button mounts the phone's storage and, once mounted, opens it in Finder.
 - macOS Phone-to-Mac media audio: the Phone page's **Phone Audio** button launches/stops the
   external mini-speakers `bt_a2dp_sink` daemon, making this Mac a Bluetooth A2DP speaker for
   the phone's media sound (one-time `enable-bt-sink.sh` from that project required; Smart

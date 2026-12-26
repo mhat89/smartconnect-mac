@@ -2965,6 +2965,8 @@ struct MenuContent: View {
     fileprivate var _cc: ObservedObject<CrossControlController> = ObservedObject(wrappedValue: CrossControlController.shared)
     private var cc: CrossControlController { _cc.wrappedValue }
     @State private var speakerRunning = false
+    @State private var filesLive = false
+    @State private var filesVolumes: [String] = []
     // The panel hosts the Phone (with the streaming controls), Messages and Notifications
     // sections directly (they used to be reachable only through the main window); the
     // full-sized pages stay there too.
@@ -3123,11 +3125,12 @@ struct MenuContent: View {
                 }
             }
 
-            // Second row, under the DND/Mirror row: Phone Audio (mini-speakers sink)
-            // and Cross Control toggles, mirroring the Phone page buttons.
+            // Second row, in the same columns as the row above (empty slots keep the
+            // alignment): Phone Audio (mini-speakers sink), Cross Control, and storage
+            // Mount/Open — mirroring the Phone page buttons.
             HStack(spacing: 6) {
                 quickAction(icon: speakerRunning ? "speaker.wave.2.fill" : "speaker.wave.2",
-                            label: "Phone Audio", enabled: true, selected: speakerRunning) {
+                            label: "Audio", enabled: true, selected: speakerRunning) {
                     Task {
                         daemon.lastMessage = await Task.detached { SpeakerLauncher.toggle() }.value
                         speakerRunning = SpeakerLauncher.isRunning()
@@ -3135,13 +3138,23 @@ struct MenuContent: View {
                 }
                 .help("Play the phone's media audio on this Mac (mini-speakers Bluetooth sink)")
                 quickAction(icon: cc.enabled ? "cursorarrow.rays" : "cursorarrow",
-                            label: "Cross Control", enabled: connected, selected: cc.enabled) {
+                            label: "Cross", enabled: connected, selected: cc.enabled) {
                     cc.setEnabled(!cc.enabled)
                 }
-                .help("Control the phone with this Mac's mouse/keyboard past the right screen edge (needs Accessibility permission)")
-                Spacer()
+                .help("Cross Control: control the phone with this Mac's mouse/keyboard past the right screen edge (needs Accessibility permission)")
+                quickAction(icon: filesLive ? "externaldrive.fill" : "externaldrive",
+                            label: filesLive ? "Files" : "Mount", enabled: connected, selected: filesLive) {
+                    Task { await mountOrOpenFiles() }
+                }
+                .help(filesLive ? "Open the mounted phone storage in Finder" : "Mount the phone's storage under /Volumes")
+                Color.clear.frame(maxWidth: .infinity)
+                Color.clear.frame(maxWidth: .infinity)
+                Color.clear.frame(maxWidth: .infinity)
             }
-            .onAppear { speakerRunning = SpeakerLauncher.isRunning() }
+            .onAppear {
+                speakerRunning = SpeakerLauncher.isRunning()
+                Task { await refreshFilesStatus() }
+            }
         }
         .padding(14)
         .background(
@@ -3149,6 +3162,33 @@ struct MenuContent: View {
                 .fill(.ultraThinMaterial))
         .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
             .strokeBorder(Color.white.opacity(0.15)))
+    }
+
+    /// Refresh the phone-storage mount state from the daemon (`files_status`).
+    @MainActor
+    private func refreshFilesStatus() async {
+        let r = await daemon.request("files_status")
+        filesLive = r["live"] as? Bool == true
+        filesVolumes = r["volumes"] as? [String] ?? []
+    }
+
+    /// Mount button (panel row 2): open the mounted volume in Finder when live,
+    /// otherwise ask the daemon to mount and open it once readable.
+    @MainActor
+    private func mountOrOpenFiles() async {
+        if filesLive, let vol = filesVolumes.first {
+            NSWorkspace.shared.open(URL(fileURLWithPath: vol))
+            return
+        }
+        _ = await daemon.request("files_mount")
+        for _ in 0..<10 {
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            await refreshFilesStatus()
+            if filesLive { break }
+        }
+        if filesLive, let vol = filesVolumes.first {
+            NSWorkspace.shared.open(URL(fileURLWithPath: vol))
+        }
     }
 
     private func quickAction(icon: String, label: String, enabled: Bool,
