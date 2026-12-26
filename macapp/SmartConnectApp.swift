@@ -3844,6 +3844,10 @@ enum SpeakerLauncher {
         let logDir = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Logs/SmartConnect")
         try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
         let logURL = logDir.appendingPathComponent("bt-a2dp-sink.log")
+        // `FileHandle(forWritingTo:)` does not create the file — first use would fail here.
+        if !FileManager.default.fileExists(atPath: logURL.path) {
+            FileManager.default.createFile(atPath: logURL.path, contents: nil, attributes: nil)
+        }
         guard let log = try? FileHandle(forWritingTo: logURL) else {
             return "Couldn't open \(logURL.path) for the sink log."
         }
