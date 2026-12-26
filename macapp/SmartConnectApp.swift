@@ -3804,10 +3804,12 @@ enum SpeakerLauncher {
     }
 
     static func isRunning() -> Bool {
-        guard let bin = resolve() else { return false }
+        // Match by executable name, not full path: a sink started manually from a
+        // terminal (`./bt_a2dp_sink`) must count too — a second instance would fail
+        // to publish its SDP record (PSM 0x0019 already claimed) and exit.
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-        p.arguments = ["-f", bin.path]
+        p.arguments = ["-f", "bt_a2dp_sink"]
         let out = Pipe()
         p.standardOutput = out
         p.standardError = FileHandle.nullDevice
@@ -3827,11 +3829,7 @@ enum SpeakerLauncher {
         if isRunning() {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-            if let bin = resolve() {
-                p.arguments = ["-f", bin.path]
-            } else {
-                p.arguments = ["-f", "bt_a2dp_sink"]
-            }
+            p.arguments = ["-f", "bt_a2dp_sink"]
             p.standardOutput = FileHandle.nullDevice
             p.standardError = FileHandle.nullDevice
             try? p.run()
