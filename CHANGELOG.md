@@ -17,7 +17,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The READM
   external mini-speakers `bt_a2dp_sink` daemon, making this Mac a Bluetooth A2DP speaker for
   the phone's media sound (one-time `enable-bt-sink.sh` from that project required; Smart
   Connect's own audio handshake is still uncaptured). Release builds made with ffmpeg present
-  now bundle the sink binary (and its enable/disable scripts) inside the app.
+  now bundle the sink binary (and its enable/disable scripts) inside the app. Turning it on
+  first stops any manually-started sink instance (gracefully), so only one sink ever runs.
 - macOS Mobile Desktop now opens in true fullscreen — one full screen with the Dock and menu
   bar hidden — with a floating button in the top-right corner to exit and re-enter fullscreen
   (the button is available in every stream window). Ported from the smart-connect-mac-mod fork.

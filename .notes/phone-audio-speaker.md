@@ -58,6 +58,16 @@ The sink binary now also ships inside the app bundle when the build machine has 
 - The one-time `enable-bt-sink.sh` (sudo) is still a manual user step — the bundled
   copy in Resources is there for convenience, the app does not run it.
 
+## Single-instance guarantee
+
+Two sink processes can never publish usefully at once (the second fails or steals the
+media channel), and a manually started terminal sink is invisible to a path-based
+running check. The toggle therefore tracks **its own** launched PID: ON with a foreign
+instance running stops that instance first (SIGTERM, so it removes its SDP records;
+SIGKILL only if it ignores SIGTERM — which risks the orphaned-record wedge described
+above), waits for it to exit, then launches ours; OFF stops everything sink-shaped.
+The status line says when a manual instance was replaced.
+
 ## Verification
 
 - mini-speakers builds on this Intel Mac (macOS 15.8.5; its Makefile's Homebrew paths

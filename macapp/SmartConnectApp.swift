@@ -3866,10 +3866,27 @@ enum SpeakerLauncher {
         return nil
     }
 
-    static func isRunning() -> Bool {
-        // Match by executable name, not full path: a sink started manually from a
-        // terminal (`./bt_a2dp_sink`) must count too — a second instance would fail
-        // to publish its SDP record (PSM 0x0019 already claimed) and exit.
+    /// PID of the sink instance this app launched (ours), or -1 when none.
+    private static var ourPid: Int32 = -1
+    private static let pidLock = NSLock()
+
+    private static func setOurPid(_ pid: Int32) {
+        pidLock.lock()
+        ourPid = pid
+        pidLock.unlock()
+    }
+
+    private static func getOurPid() -> Int32 {
+        pidLock.lock()
+        defer { pidLock.unlock() }
+        return ourPid
+    }
+
+    /// PIDs of every running sink process (ours or manually started), matched by
+    /// executable name, not full path: a sink started manually from a terminal
+    /// (`./bt_a2dp_sink`) must count too — a second instance would fail to publish
+    /// its SDP record (PSM 0x0019 already claimed) and exit.
+    static func runningPids() -> [Int32] {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
         p.arguments = ["-f", "bt_a2dp_sink"]
@@ -3880,24 +3897,55 @@ enum SpeakerLauncher {
             try p.run()
             p.waitUntilExit()
             let data = out.fileHandleForReading.readDataToEndOfFile()
-            return !(String(data: data, encoding: .utf8) ?? "").isEmpty
+            let text = String(data: data, encoding: .utf8) ?? ""
+            return text.split(whereSeparator: { $0.isNewline }).compactMap { Int32($0) }
         } catch {
-            return false
+            return []
         }
     }
 
-    /// Starts the sink if stopped, stops it if running. Returns a status line for the UI.
+    static func isRunning() -> Bool { !runningPids().isEmpty }
+
+    private static func pkillSink(sig: String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+        p.arguments = [sig, "-f", "bt_a2dp_sink"]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try? p.run()
+        p.waitUntilExit()
+    }
+
+    /// Toggles the sink with a single-instance guarantee: ON always ends with exactly
+    /// our instance running (a manually-started instance is stopped first, gracefully
+    /// with SIGTERM so it removes its SDP records; SIGKILL only as a last resort),
+    /// OFF stops everything sink-shaped. Returns a status line for the UI.
     /// Synchronous (launches + a short settle check) — call off the main actor.
     static func toggle() -> String {
-        if isRunning() {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-            p.arguments = ["-f", "bt_a2dp_sink"]
-            p.standardOutput = FileHandle.nullDevice
-            p.standardError = FileHandle.nullDevice
-            try? p.run()
-            p.waitUntilExit()
+        let pids = runningPids()
+        let ours = getOurPid()
+        if ours > 0, pids.contains(ours) {
+            pkillSink(sig: "-TERM")
+            setOurPid(-1)
             return "Phone audio sink stopped (this Mac's Bluetooth audio output is still disabled until you run mini-speakers' disable-bt-sink.sh)."
+        }
+        var replacedForeign = false
+        if !pids.isEmpty {
+            replacedForeign = true
+            pkillSink(sig: "-TERM")
+            for _ in 0..<20 {
+                if runningPids().isEmpty { break }
+                Thread.sleep(forTimeInterval: 0.2)
+            }
+            if !runningPids().isEmpty {
+                // Last resort only: SIGKILL can orphan the SDP record in bluetoothd
+                // (the next publish then fails until enable-bt-sink.sh re-runs).
+                pkillSink(sig: "-KILL")
+                for _ in 0..<10 {
+                    if runningPids().isEmpty { break }
+                    Thread.sleep(forTimeInterval: 0.2)
+                }
+            }
         }
         guard let bin = resolve() else {
             return "mini-speakers sink not found. Clone https://github.com/nathanblatter/mini-speakers, run `make`, run `./enable-bt-sink.sh` once (sudo), then try again — or set SMARTCONNECT_SPEAKER_BIN."
@@ -3922,10 +3970,13 @@ enum SpeakerLauncher {
         } catch {
             return "Couldn't launch \(bin.path): \(error.localizedDescription)"
         }
+        setOurPid(p.processIdentifier)
         Thread.sleep(forTimeInterval: 1.2)
         if isRunning() {
-            return "Phone audio sink running — on the phone, connect to this Mac in Bluetooth settings and select it as media output. (This Mac's own Bluetooth audio output is disabled while the sink runs.)"
+            let prefix = replacedForeign ? "Replaced the manually-started sink. " : ""
+            return "\(prefix)Phone audio sink running — on the phone, connect to this Mac in Bluetooth settings and select it as media output. (This Mac's own Bluetooth audio output is disabled while the sink runs.)"
         }
+        setOurPid(-1)
         return "The sink exited immediately — see ~/Library/Logs/SmartConnect/bt-a2dp-sink.log (did the one-time enable-bt-sink.sh run? is ffmpeg installed — brew install ffmpeg?)."
     }
 }
