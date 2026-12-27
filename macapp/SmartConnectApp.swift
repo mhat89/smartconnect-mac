@@ -569,6 +569,17 @@ final class ShareHubController: NSObject {
     private(set) var mode: Mode = .handle
     private(set) var dropTargeted = false
     private var started = false
+    private var mouseUpMonitor: Any?
+
+    /// Panel size for the current mode and dock edge: the collapsed pill is
+    /// vertical (34×176) on the left/right edges, horizontal elsewhere.
+    var currentSize: NSSize {
+        let base = mode.size
+        if mode == .handle && Self.dockEdge != .top {
+            return NSSize(width: base.height, height: base.width)
+        }
+        return base
+    }
 
     static var isEnabled: Bool {
         UserDefaults.standard.object(forKey: "shareHubEnabled") as? Bool ?? true
@@ -627,7 +638,7 @@ final class ShareHubController: NSObject {
             return
         }
         let p = ensurePanel()
-        let size = mode.size
+        let size = currentSize
         let origin = Self.dockOrigin(size: size)
         p.setFrame(NSRect(origin: origin, size: size), display: true)
         clampToScreen(p)
@@ -668,26 +679,18 @@ final class ShareHubController: NSObject {
 
     private func reinstall() {
         guard let panel else { return }
-        let hosting = NSHostingView(rootView: ShareHubContent(controller: self, mode: mode, targeted: dropTargeted))
+        let hosting = NSHostingView(rootView: ShareHubContent(controller: self, mode: mode, targeted: dropTargeted, edge: Self.dockEdge))
         panel.contentView = hosting
     }
 
     private func setMode(_ newMode: Mode) {
-        let oldSize = mode.size
         mode = newMode
         guard let panel else { return }
-        let newSize = newMode.size
-        if newSize != oldSize {
-            // Grow/shrink keeping the edges nearest the screen edge fixed.
-            let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
-            var origin = panel.frame.origin
-            if panel.frame.midY >= screen.midY {
-                origin.y = panel.frame.maxY - newSize.height
-            }
-            if panel.frame.midX >= screen.midX {
-                origin.x = panel.frame.maxX - newSize.width
-            }
-            panel.setFrame(NSRect(origin: origin, size: newSize), display: true)
+        let newSize = currentSize
+        if newSize != panel.frame.size {
+            // Grow/shrink from the docked edge: the stored edge+offset (clamped
+            // for the new size) decides the origin, so the panel stays flush.
+            panel.setFrame(NSRect(origin: Self.dockOrigin(size: newSize), size: newSize), display: true)
             clampToScreen(panel)
         }
         reinstall()
@@ -732,6 +735,15 @@ final class ShareHubController: NSObject {
         let mouse = NSEvent.mouseLocation
         grabOffset = NSPoint(x: mouse.x - panel.frame.origin.x, y: mouse.y - panel.frame.origin.y)
         dragStartMouse = mouse
+        // The SwiftUI DragGesture is cancelled when the panel moves under it, so
+        // its onEnded never fires — detect the release with a local mouse-up
+        // monitor instead (finishDrag is idempotent if both ever fire).
+        if mouseUpMonitor == nil {
+            mouseUpMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseUp) { [weak self] event in
+                self?.finishDrag()
+                return event
+            }
+        }
     }
 
     func dragMoved() {
@@ -742,7 +754,18 @@ final class ShareHubController: NSObject {
     }
 
     func dragEnded() {
-        guard let panel else { return }
+        finishDrag()
+    }
+
+    /// End-of-drag handling shared by the gesture and the mouse-up monitor:
+    /// a sub-threshold press is a click (toggle the drop area); anything else
+    /// snaps the pill flush to its nearest edge.
+    private func finishDrag() {
+        guard let panel, grabOffset != nil else { return }
+        if let monitor = mouseUpMonitor {
+            NSEvent.removeMonitor(monitor)
+            mouseUpMonitor = nil
+        }
         let startMouse = dragStartMouse
         grabOffset = nil
         dragStartMouse = nil
@@ -777,12 +800,16 @@ final class ShareHubController: NSObject {
             offset = Double(center.y - vf.minY - panel.frame.height / 2)
         }
         Self.setDock(edge: edge, offset: offset)
-        let target = Self.dockOrigin(size: panel.frame.size)
+        // The pill also changes shape when the edge changes (vertical on the
+        // sides), so resize to the new currentSize while moving to the dock.
+        let targetSize = currentSize
+        let target = Self.dockOrigin(size: targetSize)
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.18
             ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            panel.animator().setFrameOrigin(target)
+            panel.animator().setFrame(NSRect(origin: target, size: targetSize), display: true)
         }
+        reinstall()
     }
 
     @objc private func screenParametersChanged() {
@@ -828,6 +855,7 @@ private struct ShareHubContent: View {
     let controller: ShareHubController
     let mode: ShareHubController.Mode
     let targeted: Bool
+    let edge: ShareHubEdge
 
     var body: some View {
         switch mode {
@@ -849,8 +877,13 @@ private struct ShareHubContent: View {
             .onEnded { _ in controller.dragEnded() }
     }
 
+    /// On the left/right edges the collapsed pill stands vertical (rotated 90°,
+    /// reading upward on the left edge and downward on the right); the expanded
+    /// drop area always stays horizontal and grows inward from the docked pill.
+    private var pillVertical: Bool { edge != .top }
+
     private var pill: some View {
-        HStack(spacing: 7) {
+        let capsule = HStack(spacing: 7) {
             Image(systemName: "square.and.arrow.up")
                 .font(.system(size: 13, weight: .semibold))
             Text("Share Hub")
@@ -861,13 +894,16 @@ private struct ShareHubContent: View {
         }
         .foregroundStyle(.primary)
         .padding(.horizontal, 14)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(width: 176, height: 34)
         .background(.ultraThinMaterial, in: Capsule())
         .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12)))
         .contentShape(Capsule())
-        .gesture(dragGesture)
-        .onDrop(of: [UTType.fileURL], delegate: ShareHubDropDelegate(controller: controller))
-        .help("Click to open the drop area — drag the pill along a screen edge to move it, drop files on it to send them to your phone")
+        .rotationEffect(pillVertical ? .degrees(edge == .left ? -90 : 90) : .degrees(0))
+        return capsule
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .gesture(dragGesture)
+            .onDrop(of: [UTType.fileURL], delegate: ShareHubDropDelegate(controller: controller))
+            .help("Click to open the drop area — drag the pill along a screen edge to move it, drop files on it to send them to your phone")
     }
 
     private var dropArea: some View {
