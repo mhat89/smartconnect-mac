@@ -679,8 +679,30 @@ final class ShareHubController: NSObject {
 
     private func reinstall() {
         guard let panel else { return }
-        let hosting = NSHostingView(rootView: ShareHubContent(controller: self, mode: mode, targeted: dropTargeted, edge: Self.dockEdge))
+        let hosting = NSHostingView(rootView: ShareHubContent(controller: self, mode: mode, targeted: dropTargeted, edge: Self.dockEdge, size: currentSize))
+        // NSHostingView's default sizingOptions resize the window to the
+        // content's ideal size (176pt wide for the rotated pill capsule),
+        // which left the visual pill floating ~71pt from the docked edge
+        // inside a square panel. Opt out and drive the frame ourselves.
+        hosting.sizingOptions = []
         panel.contentView = hosting
+        panel.contentMinSize = currentSize
+        panel.contentMaxSize = currentSize
+        if panel.frame.size != currentSize {
+            panel.setFrame(NSRect(origin: panel.frame.origin, size: currentSize), display: true)
+        }
+        hosting.frame = NSRect(origin: .zero, size: currentSize)
+        // SwiftUI's first layout pass in the full app can still resize the
+        // window to the content's ideal size after the synchronous pin above
+        // (observed: width grows 34 -> 176 within a second of launch, leaving
+        // the rotated pill floating inside a square panel). Re-assert the
+        // computed size once layout has settled; it sticks after that.
+        for delay in [0.15, 0.6] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak panel] in
+                guard let self, let panel, panel.frame.size != self.currentSize else { return }
+                panel.setFrame(NSRect(origin: Self.dockOrigin(size: self.currentSize), size: self.currentSize), display: true)
+            }
+        }
     }
 
     private func setMode(_ newMode: Mode) {
@@ -786,7 +808,6 @@ final class ShareHubController: NSObject {
         let dTop = vf.maxY - center.y
         let dLeft = center.x - vf.minX
         let dRight = vf.maxX - center.x
-        let m = Double(Self.edgeMargin)
         let edge: ShareHubEdge
         let offset: Double
         if dTop <= dLeft && dTop <= dRight {
@@ -873,16 +894,24 @@ private struct ShareHubContent: View {
     let mode: ShareHubController.Mode
     let targeted: Bool
     let edge: ShareHubEdge
+    /// The panel size for this mode/edge. Pinning the root to it keeps the
+    /// hosting view's ideal size equal to the panel size — otherwise the
+    /// rotated pill capsule's 176pt layout width becomes the window's
+    /// minimum width and the panel grows to a 176×176 square.
+    let size: NSSize
 
     var body: some View {
-        switch mode {
-        case .handle:
-            pill
-        case .expanded:
-            dropArea
-        case .sending:
-            sendingCard
+        Group {
+            switch mode {
+            case .handle:
+                pill
+            case .expanded:
+                dropArea
+            case .sending:
+                sendingCard
+            }
         }
+        .frame(width: size.width, height: size.height)
     }
 
     private var dragGesture: some Gesture {
