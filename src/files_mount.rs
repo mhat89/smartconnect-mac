@@ -52,6 +52,11 @@ pub struct FilesMount {
     user_unmounted: AtomicBool,
     /// Cached result of the latest `volume_live()` probe so `status()` stays instant.
     live: AtomicBool,
+    /// Consecutive supervisor polls whose readability probe failed. A force-restart
+    /// needs several in a row: during a heavy copy the probe's directory open can
+    /// stall behind the mount's serialized NFS work for longer than the probe timeout
+    /// even though the mount is healthy — one failed probe must not kill it mid-copy.
+    not_live_polls: AtomicU32,
     /// Consecutive mount attempts that exited fast or never became readable.
     fast_failures: AtomicU32,
     /// Last spawn/exit error line, surfaced to the desktop UI.
@@ -182,11 +187,14 @@ impl FilesMount {
         self.live.store(false, Ordering::SeqCst);
         #[cfg(target_os = "macos")]
         {
+            let _ = force; // graceful-then-kill on both paths; see below
             let volumes = self.volumes();
-            let mut forced_kill = force;
-            if force && let Some(pid) = launchd_pid() {
-                signal(pid, libc::SIGKILL);
-            }
+            // Graceful first even when `force` is set: SIGKILLing the mount process
+            // leaves its FSKit registration wedged (the volume stays in the mount
+            // table answering ENXIO, and later mounts at the same path phantom the
+            // same way), whereas the SIGTERM handler unmounts cleanly. SIGKILL only
+            // if the process ignores the graceful stop past STOP_GRACE below.
+            let mut forced_kill = false;
             launchctl_remove();
             let deadline = Instant::now() + STOP_GRACE;
             while launchd_pid().is_some() && Instant::now() < deadline {
@@ -465,19 +473,21 @@ impl FilesMount {
                     let is_live = self.volume_live().await;
                     self.live.store(is_live, Ordering::SeqCst);
                     if is_live {
+                        self.not_live_polls.store(0, Ordering::SeqCst);
                         // Reset backoff once a mount is confirmed readable.
                         if self.fast_failures.load(Ordering::SeqCst) > 0
                             || self.last_error.lock().unwrap().is_some()
                         {
                             self.reset_backoff();
                         }
-                    } else {
+                    } else if self.not_live_polls.fetch_add(1, Ordering::SeqCst) + 1 >= 3 {
                         let stuck = self
                             .started_at
                             .lock()
                             .unwrap()
                             .is_some_and(|t| t.elapsed() > MOUNT_STARTUP_GRACE);
                         if stuck {
+                            self.not_live_polls.store(0, Ordering::SeqCst);
                             warn!("files: mount is running but its volume is not readable; restarting it");
                             self.stop_child(true).await;
                             self.record_failure(Some(

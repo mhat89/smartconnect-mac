@@ -67,6 +67,12 @@ struct PhoneEndpoint {
 /// mount" symptom. A genuine status error is a plain `anyhow` message with no `RpcError` in its
 /// chain, so it is never retried here.
 fn call_failed(e: &anyhow::Error) -> bool {
+    // A timed-out RPC leaves its reply pending on the single-flight connection, so the
+    // stream is desynced exactly like a dropped link: the client must be thrown away and
+    // redialed rather than reused (the next caller would read the stale reply as its own).
+    if e.chain().any(|cause| cause.downcast_ref::<tokio::time::error::Elapsed>().is_some()) {
+        return true;
+    }
     e.chain()
         .filter_map(|cause| cause.downcast_ref::<RpcError>())
         .any(|rpc| match rpc {
@@ -141,6 +147,10 @@ pub struct PhoneFs {
     dir_cache: Mutex<HashMap<u64, (Vec<DirEntryData>, Instant)>>,
     // (parent, name) -> expiry for names recently found to be absent.
     neg_cache: Mutex<HashMap<(u64, Vec<u8>), Instant>>,
+    // Bytes written UNSTABLE per inode since the last COMMIT. The phone buffers
+    // UNSTABLE writes in volatile memory, so a long copy is flushed every 64 MiB
+    // (see `write_impl`) instead of accumulating the whole file before close COMMITs it.
+    uncommitted: Mutex<HashMap<u64, u64>>,
     // Runtime that drives the async NFS calls from the blocking FUSE callbacks.
     runtime: Handle,
 }
@@ -173,6 +183,7 @@ impl PhoneFs {
             name_cache: Mutex::new(HashMap::new()),
             dir_cache: Mutex::new(HashMap::new()),
             neg_cache: Mutex::new(HashMap::new()),
+            uncommitted: Mutex::new(HashMap::new()),
             runtime,
         }
     }
@@ -617,6 +628,31 @@ impl PhoneFs {
 
         // The size in the attribute cache is now stale.
         self.attr_cache.lock().await.remove(&ino);
+
+        // Every ~64 MiB of UNSTABLE writes, COMMIT so the phone flushes its volatile
+        // buffer to storage now instead of at close. A multi-hundred-MB copy otherwise
+        // grows that buffer without bound; under sustained writes the phone's File
+        // Station goes quiet (or dies), the blocked RPCs stall past the FSKit layer's
+        // patience, and the whole session is torn down mid-copy ("the device
+        // disappeared" in Finder, ENXIO phantom mount afterwards).
+        const COMMIT_EVERY: u64 = 64 * 1024 * 1024;
+        let due = {
+            let mut pending = self.uncommitted.lock().await;
+            let total = pending.entry(ino).or_insert(0);
+            *total += written as u64;
+            if *total >= COMMIT_EVERY {
+                *total = 0;
+                true
+            } else {
+                false
+            }
+        };
+        if due {
+            tracing::info!(%ino, "files: periodic COMMIT during write (64 MiB uncommitted reached)");
+            let mut client = self.nfs_client.lock().await;
+            let client = client.as_mut().context("no NFS client")?;
+            commit_file(client, &fh).await?;
+        }
         Ok(written)
     }
 
@@ -626,7 +662,9 @@ impl PhoneFs {
         let fh = self.file_handle(ino).await?;
         let mut client = self.nfs_client.lock().await;
         let client = client.as_mut().context("no NFS client")?;
-        commit_file(client, &fh).await
+        commit_file(client, &fh).await?;
+        self.uncommitted.lock().await.remove(&ino);
+        Ok(())
     }
 
     /// Apply attribute changes (truncate, chmod, chown, utimes) and return the fresh attributes.

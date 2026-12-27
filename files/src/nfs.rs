@@ -28,6 +28,30 @@ pub struct NfsConnection {
 /// request than this, so reads and writes are split here as the last line of defence.
 pub const MAX_IO: usize = 256 * 1024;
 
+/// Upper bound on one NFS RPC reply. A stalled reply (the phone's File Station going
+/// quiet under a sustained write) must not hold the single-flight connection — and the
+/// FUSE request behind it — forever: the kernel FSKit layer eventually gives up on the
+/// session, leaving a phantom mount that answers ENXIO to everything ("the device
+/// disappeared" in Finder) until the process is restarted. On expiry the caller drops
+/// the connection (see `call_failed` in mount.rs, which treats a timeout as a dropped
+/// link), so the mount stays alive and the next operation redials.
+pub const RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// `COMMIT` flushes everything written UNSTABLE so far, which can take the phone a few
+/// seconds on a large backlog, so it gets a longer bound than a single READ/WRITE.
+pub const COMMIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+async fn rpc<T, E, F>(bound: std::time::Duration, what: &str, fut: F) -> Result<T>
+where
+    E: std::error::Error + Send + Sync + 'static,
+    F: std::future::Future<Output = std::result::Result<T, E>>,
+{
+    tokio::time::timeout(bound, fut)
+        .await
+        .map_err(|e| anyhow::Error::new(e).context(format!("{what} timed out after {}s", bound.as_secs())))?
+        .map_err(anyhow::Error::from)
+}
+
 /// List the NFS exports the phone's File Station advertises (MOUNT `EXPORT`).
 ///
 /// The phone exports its built-in storage (`/sdcard`) and, when one is present, the SD card as a
@@ -183,7 +207,7 @@ pub async fn read_file(
             count: want,
         };
 
-        match nfs_client.read(&args).await.context("READ")? {
+        match rpc(RPC_TIMEOUT, "READ", nfs_client.read(&args)).await.context("READ")? {
             Nfs3Result::Ok(ok) => {
                 let n = ok.data.0.len();
                 out.extend_from_slice(&ok.data.0);
@@ -596,7 +620,7 @@ pub async fn write_file(
             stable: stable_how::UNSTABLE,
             data: Opaque::owned(chunk.to_vec()),
         };
-        match nfs_client.write(&args).await.context("WRITE")? {
+        match rpc(RPC_TIMEOUT, "WRITE", nfs_client.write(&args)).await.context("WRITE")? {
             Nfs3Result::Ok(ok) => {
                 if ok.count == 0 {
                     break; // no progress: stop instead of spinning
@@ -620,7 +644,7 @@ pub async fn commit_file(
         offset: 0,
         count: 0,
     };
-    match nfs_client.commit(&args).await.context("COMMIT")? {
+    match rpc(COMMIT_TIMEOUT, "COMMIT", nfs_client.commit(&args)).await.context("COMMIT")? {
         Nfs3Result::Ok(_) => Ok(()),
         Nfs3Result::Err(err) => Err(anyhow::anyhow!("COMMIT failed: {err:?}")),
     }

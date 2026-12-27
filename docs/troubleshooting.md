@@ -316,6 +316,16 @@ For GStreamer-level detail, run the viewer by hand with
   rejects mounts whose responsible process is the bundled app. If a mount still fails this way,
   toggle macFUSE (local) off and on in that settings pane, restart the Mac if it asks, and check
   `~/Library/Logs/SmartConnect/smartconnect-files.log`.
+- **macOS: a large copy (over ~100 MB) fails with “the device disappeared” and the volume then
+  answers “Device not configured”**: the phone's File Station goes quiet under a sustained write
+  (all writes are UNSTABLE, so it buffers them in memory until COMMIT), a single NFS reply stalls,
+  and the FSKit layer tears the session down, leaving a phantom mount. Fixed by bounding every
+  NFS RPC (15 s; 30 s for COMMIT) and dropping the desynced connection instead of blocking,
+  COMMITting every 64 MiB during a write, and requiring the supervisor to see several failed
+  probes in a row before force-restarting a mount. If you still hit it: unmount from the app
+  (graceful — do not `kill -9` the mount process, that wedges the FSKit registration), then
+  mount again. If the macFUSE extension was only just enabled, reboot once so `fskitd` loads it
+  properly; mounts made before that reboot register but answer ENXIO to every operation.
 - **Files say "Input/output error" for a while, then work again**: the phone went away (Wi-Fi drop,
   sleep, `smartconnectd` restarting). The mount stays up and reconnects by itself once the phone is
   connected again; nothing to do. After 10 minutes without the phone the helper unmounts.

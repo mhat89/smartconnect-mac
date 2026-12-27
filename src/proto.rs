@@ -235,10 +235,11 @@ mod tests {
         assert_eq!(both["13"], 8);
         assert_eq!(both["26"], 1);
         // Without the flag unanswered services stay hidden (1 and 15 are advertised by default
-        // on macOS: the menu-bar app's stream host answers them; 3 by the webcam helper).
+        // on macOS: the menu-bar app's stream host answers them; 3 by the webcam helper;
+        // 26 Cross Control is answered by the app itself on every platform).
         let off = caps_with(&[], false);
         assert_eq!(off["3"], 1, "svc 3 is on by default (smartconnect-webcam)");
-        assert!(off.get("26").is_none());
+        assert_eq!(off["26"], 1, "svc 26 is on by default (Cross Control in the app)");
         assert_eq!(off["1"], 1, "svc 1 is on by default (stream host in the app)");
         assert_eq!(off["15"], 1, "svc 15 is on by default (stream host in the app)");
     }

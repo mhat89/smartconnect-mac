@@ -10,6 +10,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The READM
 
 ### Added
 
+- macOS files mount: large copies (>100 MB) no longer tear the mount down mid-copy ("the device
+  disappeared" in Finder, then a phantom volume answering ENXIO). Every NFS RPC is now bounded
+  (15 s, 30 s for COMMIT) with the desynced connection dropped and redialed instead of blocking
+  the FUSE session open; writes COMMIT every 64 MiB instead of buffering UNSTABLE in the phone's
+  memory until close; the mount supervisor needs several consecutive failed readability probes
+  before force-restarting a mount (a probe stall behind a heavy copy no longer kills it), and
+  its force path tries the graceful SIGTERM unmount before SIGKILL, which otherwise wedges the
+  FSKit registration.
 - macOS: when the `smartconnectd` daemon is not running, its status texts become clickable
   **Start** controls (menu-bar panel title row and **Start daemon** menu row, Home header
   status and button, Phone page daemon label, Settings → Data) — the controls appear only

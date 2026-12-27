@@ -1,0 +1,31 @@
+# Large copies through the Finder mount (macOS)
+
+**What:** copying a file over ~100 MB through the macFUSE mount failed mid-copy — Finder
+reported *"The operation can't be completed because the device disappeared"*, and afterwards
+the volume stayed in the mount table answering ENXIO (*Device not configured*) to every
+operation. Small files copied fine.
+
+**How (observed on the user's Mac, 2026-12-27):** the mount process stayed alive throughout
+(the daemon supervisor logged no restart), yet `ls` on the volume returned ENXIO — the FSKit
+channel between kernel and process was dead. The chain: writes go out UNSTABLE, so the phone
+buffers them in volatile memory until the close COMMIT; under a sustained write its File
+Station goes quiet, one NFS reply stalls with no bound on it, every other operation queues
+behind the single-connection mutex, and the FSKit layer gives up on the session. A second
+contributor: the supervisor's readability probe could itself stall >5 s behind a heavy copy
+and, after the 65 s startup grace, force-kill a healthy mount — and its SIGKILL-first force
+path wedged the FSKit registration, so even respawned mounts phantomed (and spun) the same way.
+
+**Fix:** bound every NFS RPC in `files/src/nfs.rs` (15 s READ/WRITE, 30 s COMMIT; expiry has
+`tokio::time::error::Elapsed` in the chain, which `call_failed` in `mount.rs` now treats as a
+dropped link — client dropped, next op redials, mount survives). `write_impl` COMMITs every
+64 MiB of UNSTABLE writes per file (`uncommitted` counter, reset by `commit_impl`) so the
+phone's volatile buffer stays bounded. The supervisor (`src/files_mount.rs`) requires 3
+consecutive failed probes before a stuck-restart, and `stop_child` on macOS always tries the
+graceful launchd-remove (SIGTERM handler unmounts cleanly) before SIGKILL + `diskutil force`.
+
+**Why not STABLE writes:** marking every WRITE stable would sync per 256 KiB chunk — correct
+but slow over Wi-Fi TLS to a phone. Periodic COMMIT keeps the speed and bounds the risk to
+64 MiB of volatile data.
+
+**Verification:** unit tests pass; mount verified readable after reinstall (ls rc=0). A live
+1 GB Finder copy is pending user confirmation.
