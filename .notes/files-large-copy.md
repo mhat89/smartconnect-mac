@@ -27,5 +27,10 @@ graceful launchd-remove (SIGTERM handler unmounts cleanly) before SIGKILL + `dis
 but slow over Wi-Fi TLS to a phone. Periodic COMMIT keeps the speed and bounds the risk to
 64 MiB of volatile data.
 
-**Verification:** unit tests pass; mount verified readable after reinstall (ls rc=0). A live
-1 GB Finder copy is pending user confirmation.
+**Verification:** unit tests pass; mount verified readable after reinstall (ls rc=0). Follow-up
+diagnosis with fuller error chains showed the first WRITE on a fresh mount connection timing
+out repeatedly (kernel retries masked it for `dd`, Finder aborted with EIO/error -50), so the
+write callback now also goes through `reconnecting()` — rewriting the same bytes at the same
+offset after a redial is idempotent. Controlled `dd` writes through the mount after that:
+20 MiB in 24 s and 100 MiB in 41 s, full byte counts, no write errors replied, periodic COMMIT
+observed at 64 MiB. A live 1 GB Finder copy is pending user confirmation.

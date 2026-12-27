@@ -225,11 +225,11 @@ impl PhoneFs {
         Ok(())
     }
 
-    /// Run a read-path operation, redialing when the first attempt failed at the RPC level.
+    /// Run an operation, redialing when the first attempt failed at the RPC level.
     /// Without this a dropped link — or a reply the client could not parse — makes every later
     /// request fail with EIO until the whole helper process is restarted, leaving the volume
     /// unreadable in the app and the Finder sidebar. The retry is idempotent, so it is safe for
-    /// the read path (getattr/lookup/read/readdir) it is used for.
+    /// reads (getattr/lookup/read/readdir) and for writes (same bytes at the same offset).
     async fn reconnecting<T, F, Fut>(&self, mut op: F) -> Result<T>
     where
         F: FnMut() -> Fut,
@@ -863,7 +863,7 @@ impl Filesystem for PhoneFs {
         {
             Ok(data) => reply.data(&data),
             Err(e) => {
-                tracing::error!(%ino, %e, "read failed");
+                tracing::error!(%ino, e = tracing::field::display(format_args!("{e:#}")), "read failed");
                 reply.error(Errno::EIO);
             }
         }
@@ -918,13 +918,18 @@ impl Filesystem for PhoneFs {
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        match self.runtime.block_on(self.write_impl(ino.into(), offset, data)) {
+        // Retry through the reconnect helper like reads: a WRITE that timed out or
+        // whose reply was lost may or may not have landed, but rewriting the same
+        // bytes at the same offset is idempotent (NFS WRITE is positional), so
+        // redialing and resending this chunk is safe. Without the retry the first
+        // chunk on a fresh-but-stale connection eats a 15 s RPC timeout and Finder
+        // aborts the whole copy with EIO (error -50, zero-byte file left behind);
+        // `dd` only survived because the kernel requeues failed writes.
+        match self.runtime.block_on(self.reconnecting(|| self.write_impl(ino.into(), offset, data))) {
             Ok(n) => reply.written(n),
             Err(e) => {
-                // A dropped link is not replayed blindly here: the write may have
-                // landed. Just drop the dead client so the next call redials.
                 self.runtime.block_on(self.note_link_loss(&e));
-                tracing::error!(%ino, offset, %e, "write failed");
+                tracing::error!(%ino, offset, e = tracing::field::display(format_args!("{e:#}")), "write failed");
                 reply.error(errno_from(&e));
             }
         }
