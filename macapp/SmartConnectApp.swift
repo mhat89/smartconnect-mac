@@ -1154,6 +1154,15 @@ final class DaemonClient: ObservableObject {
         }
     }
 
+    /// Start the daemon when it is not running (the clickable "Daemon offline" controls).
+    /// The subscribe loop notices the new daemon connection within a couple of seconds and
+    /// flips `online` back to true on its own.
+    func startDaemon() {
+        guard !online else { return }
+        lastMessage = "Starting daemon…"
+        AppDelegate.shared?.startDaemonFromUI()
+    }
+
     func connect() {
         Task {
             busy = true
@@ -2833,6 +2842,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Starts the daemon on demand, for the UI's Start controls (shown only while the daemon
+    /// is offline). Same launch path as at app start; a no-op when the control socket already
+    /// answers. Runs off the main thread because the launch settle-check sleeps briefly.
+    func startDaemonFromUI() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = self.ensureDaemonRunning()
+        }
+    }
+
     /// A daemon or helper process that may still be running from an older copy of the app.
     private struct DaemonProcess {
         let pid: pid_t
@@ -2979,13 +2997,27 @@ struct MenuContent: View {
                 Text("Smart Connect")
                     .font(.system(.title3, design: .default, weight: .semibold))
                 Spacer()
-                Circle()
-                    .fill(connectionColor)
-                    .frame(width: 7, height: 7)
-                Text(connectionLabel)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                if daemon.online {
+                    Circle()
+                        .fill(connectionColor)
+                        .frame(width: 7, height: 7)
+                    Text(connectionLabel)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                } else {
+                    Button { daemon.startDaemon() } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "play.circle.fill")
+                            Text("Daemon offline — Start")
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .lineLimit(1)
+                    }
+                    .buttonStyle(.plain)
+                    .help("The smartconnectd daemon is not running — click to start it")
+                }
             }
             .padding(.horizontal, 2)
 
@@ -3022,6 +3054,11 @@ struct MenuContent: View {
 
             // Menu-style rows: Open, Settings, Quit.
             VStack(spacing: 1) {
+                if !daemon.online {
+                    MenuRowButton(title: "Start daemon", icon: "play.circle") {
+                        daemon.startDaemon()
+                    }
+                }
                 MenuRowButton(title: "Open Smart Connect", icon: "macwindow") {
                     WindowActionBridge.shared.openMain()
                     NSApp.activate(ignoringOtherApps: true)
@@ -6269,6 +6306,7 @@ private struct HomeHeader: View {
     }
 
     private var statusText: String {
+        if !daemon.online { return "Daemon stopped" }
         if connected { return "Connected" }
         if daemon.status?.paired == true { return "Not connected" }
         return "No phone paired"
@@ -6312,14 +6350,28 @@ private struct HomeHeader: View {
                 .font(.system(.title3, design: .default, weight: .bold))
                 .lineLimit(1)
             HStack(spacing: 6) {
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(connected ? Color.green : Color.secondary.opacity(0.55))
-                        .frame(width: 7, height: 7)
-                    Text(statusText)
+                if daemon.online {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(connected ? Color.green : Color.secondary.opacity(0.55))
+                            .frame(width: 7, height: 7)
+                        Text(statusText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                } else {
+                    Button { daemon.startDaemon() } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "play.circle.fill")
+                            Text("Daemon stopped — Start")
+                        }
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.orange)
                         .lineLimit(1)
+                    }
+                    .buttonStyle(.plain)
+                    .help("The smartconnectd daemon is not running — click to start it")
                 }
                 if connected, let s {
                     DeviceStatusPill(icon: "battery.75",
@@ -6336,7 +6388,11 @@ private struct HomeHeader: View {
     @ViewBuilder
     private var actions: some View {
         let s = daemon.status
-        if connected {
+        if !daemon.online {
+            Button("Start daemon") { daemon.startDaemon() }
+                .buttonStyle(.borderedProminent)
+                .help("Start the smartconnectd daemon")
+        } else if connected {
             let dndOn = s?.dnd == true
             headerAction(icon: dndOn ? "moon.fill" : "moon", label: "DND", selected: dndOn) {
                 Task { _ = await daemon.setDnd(!dndOn) }
@@ -7755,8 +7811,12 @@ struct PhoneView: View {
                         Label("Daemon running", systemImage: "checkmark.circle")
                             .font(.caption).foregroundStyle(.secondary)
                     } else {
-                        Label("Daemon not running", systemImage: "exclamationmark.triangle")
-                            .font(.caption).foregroundStyle(.orange)
+                        Button { daemon.startDaemon() } label: {
+                            Label("Daemon not running — Start", systemImage: "play.circle.fill")
+                                .font(.caption).foregroundStyle(.orange)
+                        }
+                        .buttonStyle(.borderless)
+                        .help("The smartconnectd daemon is not running — click to start it")
                     }
                 }
 
@@ -10972,8 +11032,15 @@ struct SettingsView: View {
                     .buttonStyle(.link)
                 }
                 LabeledContent("Daemon") {
-                    Text(daemon.online ? "running" : "stopped")
-                        .foregroundStyle(daemon.online ? .green : .orange)
+                    if daemon.online {
+                        Text("running")
+                            .foregroundStyle(.green)
+                    } else {
+                        Button("stopped — Start") { daemon.startDaemon() }
+                            .buttonStyle(.link)
+                            .foregroundStyle(.orange)
+                            .help("The smartconnectd daemon is not running — click to start it")
+                    }
                 }
                 LabeledContent("Logs") {
                     Button("Show in Finder") {

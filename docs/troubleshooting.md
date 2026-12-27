@@ -41,6 +41,7 @@ and open an issue. Remove personal data first: phone numbers, names, message tex
 | `clipboard: no Wayland session` | `WAYLAND_DISPLAY` is missing from the service environment. See [Clipboard doesn't sync](#clipboard-doesnt-sync). |
 | `helpers: no graphical session` | Neither `WAYLAND_DISPLAY` nor `DISPLAY` is set, so the stream host, Cross Control and the phone display won't start. Import them (see below). |
 | The service never starts at login | Your session may never reach `graphical-session.target`. Check `systemctl --user is-active graphical-session.target`, and start the daemon from your compositor's autostart if needed. |
+| macOS app says “Daemon offline” / “Daemon stopped” | `smartconnectd` isn't running (it is normally started by the app at launch). Click the status text — **Daemon offline — Start** in the menu-bar panel, **Daemon stopped — Start** on Home, or **Start daemon** in the panel menu — to launch it; the app reconnects on its own within a few seconds. If it keeps stopping, check `~/Library/Logs/SmartConnect/smartconnectd.log`. |
 
 Importing the session environment into the user manager:
 

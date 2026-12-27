@@ -10,6 +10,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The READM
 
 ### Added
 
+- macOS: when the `smartconnectd` daemon is not running, its status texts become clickable
+  **Start** controls (menu-bar panel title row and **Start daemon** menu row, Home header
+  status and button, Phone page daemon label, Settings → Data) — the controls appear only
+  while the daemon is stopped, launch it through the same path as app start, and disappear
+  once it answers again.
 - macOS menu-bar panel: **Phone Audio** (speaker), **Cross Control** and storage **Mount**
   toggles now sit in a second row under the DND/Mirror quick actions, aligned to its columns;
   the storage button mounts the phone's storage and, once mounted, opens it in Finder.
