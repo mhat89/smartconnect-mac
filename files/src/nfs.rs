@@ -156,8 +156,7 @@ pub async fn list_dir(
             maxcount: 32768,
         };
 
-        let res = nfs_client
-            .readdirplus(&args)
+        let res = rpc(RPC_TIMEOUT, "READDIRPLUS", nfs_client.readdirplus(&args))
             .await
             .context("READDIRPLUS")?;
 
@@ -230,8 +229,7 @@ pub async fn get_attr(
         object: nfs_fh3 { data: Opaque::owned(fh.to_vec()) },
     };
 
-    let res = nfs_client
-        .getattr(&args)
+    let res = rpc(RPC_TIMEOUT, "GETATTR", nfs_client.getattr(&args))
         .await
         .context("GETATTR")?;
 
@@ -254,8 +252,7 @@ pub async fn lookup(
         },
     };
 
-    let res = nfs_client
-        .lookup(&args)
+    let res = rpc(RPC_TIMEOUT, "LOOKUP", nfs_client.lookup(&args))
         .await
         .context("LOOKUP")?;
 
@@ -528,7 +525,13 @@ pub async fn fsstat(
     let args = FSSTAT3args {
         fsroot: nfs_fh3 { data: Opaque::owned(fsroot_fh.to_vec()) },
     };
-    match nfs_client.fsstat(&args).await.context("FSSTAT")? {
+    // Shorter bound: statfs sits on Finder's browsing path, and a stall here must
+    // fall back to the cached/fallback figures quickly instead of spinning a FUSE
+    // thread in TLS poll_read until the FSKit layer tears the session down.
+    match rpc(std::time::Duration::from_secs(5), "FSSTAT", nfs_client.fsstat(&args))
+        .await
+        .context("FSSTAT")?
+    {
         Nfs3Result::Ok(ok) => Ok((ok.tbytes, ok.fbytes, ok.abytes, ok.tfiles, ok.ffiles)),
         Nfs3Result::Err(err) => Err(anyhow::anyhow!("FSSTAT failed: {err:?}")),
     }
@@ -552,7 +555,7 @@ pub async fn create_file(
         },
         how: createhow3::UNCHECKED(attributes),
     };
-    let ok = match nfs_client.create(&args).await.context("CREATE")? {
+    let ok = match rpc(RPC_TIMEOUT, "CREATE", nfs_client.create(&args)).await.context("CREATE")? {
         Nfs3Result::Ok(ok) => ok,
         Nfs3Result::Err(err) => return Err(anyhow::anyhow!("CREATE failed: {err:?}")),
     };
@@ -584,7 +587,7 @@ pub async fn make_dir(
         },
         attributes,
     };
-    let ok = match nfs_client.mkdir(&args).await.context("MKDIR")? {
+    let ok = match rpc(RPC_TIMEOUT, "MKDIR", nfs_client.mkdir(&args)).await.context("MKDIR")? {
         Nfs3Result::Ok(ok) => ok,
         Nfs3Result::Err(err) => return Err(anyhow::anyhow!("MKDIR failed: {err:?}")),
     };
@@ -686,7 +689,7 @@ pub async fn setattr_file(
         new_attributes: attributes,
         guard: Nfs3Option::None,
     };
-    match nfs_client.setattr(&args).await.context("SETATTR")? {
+    match rpc(RPC_TIMEOUT, "SETATTR", nfs_client.setattr(&args)).await.context("SETATTR")? {
         Nfs3Result::Ok(_) => Ok(()),
         Nfs3Result::Err(err) => Err(anyhow::anyhow!("SETATTR failed: {err:?}")),
     }
@@ -704,7 +707,7 @@ pub async fn remove_file(
             name: name.as_bytes().to_vec().into(),
         },
     };
-    match nfs_client.remove(&args).await.context("REMOVE")? {
+    match rpc(RPC_TIMEOUT, "REMOVE", nfs_client.remove(&args)).await.context("REMOVE")? {
         Nfs3Result::Ok(_) => Ok(()),
         Nfs3Result::Err(err) => Err(anyhow::anyhow!("REMOVE failed: {err:?}")),
     }
@@ -722,7 +725,7 @@ pub async fn remove_dir(
             name: name.as_bytes().to_vec().into(),
         },
     };
-    match nfs_client.rmdir(&args).await.context("RMDIR")? {
+    match rpc(RPC_TIMEOUT, "RMDIR", nfs_client.rmdir(&args)).await.context("RMDIR")? {
         Nfs3Result::Ok(_) => Ok(()),
         Nfs3Result::Err(err) => Err(anyhow::anyhow!("RMDIR failed: {err:?}")),
     }
@@ -746,7 +749,7 @@ pub async fn rename_entry(
             name: to_name.as_bytes().to_vec().into(),
         },
     };
-    match nfs_client.rename(&args).await.context("RENAME")? {
+    match rpc(RPC_TIMEOUT, "RENAME", nfs_client.rename(&args)).await.context("RENAME")? {
         Nfs3Result::Ok(_) => Ok(()),
         Nfs3Result::Err(err) => Err(anyhow::anyhow!("RENAME failed: {err:?}")),
     }

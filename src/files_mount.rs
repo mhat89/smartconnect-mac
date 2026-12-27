@@ -308,6 +308,14 @@ impl FilesMount {
             let bin = Self::binary();
             let log_path = Self::log_path();
             launchctl_remove();
+            // `SMARTCONNECT_FILES_DEBUG=1` on the daemon turns on the mount helper's
+            // debug logging (per-FUSE-op traces in smartconnect-files.log) — the only
+            // way to see which operation a failing client (e.g. Finder) issued.
+            let debug_args: &[&str] = if std::env::var("SMARTCONNECT_FILES_DEBUG").is_ok_and(|v| v == "1") {
+                &["--debug"]
+            } else {
+                &[]
+            };
             let out = std::process::Command::new("launchctl")
                 .args(["submit", "-l", LAUNCHD_LABEL, "-o"])
                 .arg(&log_path)
@@ -315,6 +323,7 @@ impl FilesMount {
                 .arg(&log_path)
                 .arg("--")
                 .arg(&bin)
+                .args(debug_args)
                 .args(["mount", "--volname", name])
                 .stdin(Stdio::null())
                 .output()
@@ -347,6 +356,9 @@ impl FilesMount {
         let log_path = Self::log_path();
         let log = std::fs::OpenOptions::new().create(true).append(true).open(&log_path)?;
         let mut cmd = Command::new(&bin);
+        if std::env::var("SMARTCONNECT_FILES_DEBUG").is_ok_and(|v| v == "1") {
+            cmd.arg("--debug");
+        }
         cmd.arg("mount")
             .arg("--volname")
             .arg(name)

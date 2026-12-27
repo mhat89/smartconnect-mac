@@ -4,7 +4,8 @@ use anyhow::{Context, Result};
 use fuser::{
     BsdFileFlags, Config, Errno, FileAttr, FileHandle, FileType, Filesystem, Generation, INodeNo,
     KernelConfig, LockOwner, MountOption, OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate,
-    ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyWrite, Request, SessionACL,
+    ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyWrite, ReplyXattr, Request,
+    SessionACL,
     TimeOrNow, WriteFlags,
 };
 use nfs3_client::{Nfs3Client, RpcError, tokio::TokioIo};
@@ -43,8 +44,11 @@ const NEG_TTL: Duration = Duration::from_secs(30);
 /// Station has a moment to accept the new session.
 const RECONNECT_DELAY: Duration = Duration::from_millis(250);
 /// Upper bound on one reconnect attempt (the fresh-ports handshake included), so a
-/// phone that has gone to sleep cannot hold a FUSE thread open indefinitely.
-const RECONNECT_GRACE: Duration = Duration::from_secs(10);
+/// phone that has gone to sleep cannot hold a FUSE thread open indefinitely. 20 s:
+/// a fresh handshake alone can take ~16 s (two 15 s-capped response reads when the
+/// phone answers slowly while its File Station restarts), and cutting it at 10 s
+/// made every reconnect after a mid-copy drop fail, aborting the copy.
+const RECONNECT_GRACE: Duration = Duration::from_secs(20);
 
 /// The phone's File Station endpoint. Kept behind a lock because a reconnect may
 /// replace it: the phone hands out new ports each time its session restarts.
@@ -71,6 +75,13 @@ fn call_failed(e: &anyhow::Error) -> bool {
     // stream is desynced exactly like a dropped link: the client must be thrown away and
     // redialed rather than reused (the next caller would read the stale reply as its own).
     if e.chain().any(|cause| cause.downcast_ref::<tokio::time::error::Elapsed>().is_some()) {
+        return true;
+    }
+    // "no NFS client": another FUSE thread dropped the client for a reconnect between
+    // this op's ensure_connected and its lock. Transient by definition — the reconnect
+    // in progress (or the retry's own) restores the client, so retrying is correct and
+    // aborting here would fail e.g. a Finder copy over a race it cannot see.
+    if e.to_string() == "no NFS client" {
         return true;
     }
     e.chain()
@@ -151,6 +162,11 @@ pub struct PhoneFs {
     // UNSTABLE writes in volatile memory, so a long copy is flushed every 64 MiB
     // (see `write_impl`) instead of accumulating the whole file before close COMMITs it.
     uncommitted: Mutex<HashMap<u64, u64>>,
+    // Extended attributes, kept in memory for this mount session: NFSv3 has no xattr
+    // protocol, and Finder's copy (`copyfile`) aborts the whole copy if setting
+    // `com.apple.FinderInfo` fails (error -50 before the first byte is written).
+    // Session-only storage is enough — the phone ignores these attributes anyway.
+    xattrs: Mutex<HashMap<(u64, Vec<u8>), Vec<u8>>>,
     // Runtime that drives the async NFS calls from the blocking FUSE callbacks.
     runtime: Handle,
 }
@@ -184,6 +200,7 @@ impl PhoneFs {
             dir_cache: Mutex::new(HashMap::new()),
             neg_cache: Mutex::new(HashMap::new()),
             uncommitted: Mutex::new(HashMap::new()),
+            xattrs: Mutex::new(HashMap::new()),
             runtime,
         }
     }
@@ -754,7 +771,17 @@ impl PhoneFs {
             let stats = {
                 let mut client = self.nfs_client.lock().await;
                 match client.as_mut() {
-                    Some(client) => crate::nfs::fsstat(client, &root_fh).await.ok(),
+                    Some(c) => match crate::nfs::fsstat(c, &root_fh).await {
+                        Ok(s) => Some(s),
+                        Err(_) => {
+                            // Timed out or desynced: a late FSSTAT reply would be read
+                            // as the next caller's own, so drop the client and let the
+                            // next operation redial (statfs itself still answers with
+                            // the fallback figures below).
+                            *client = None;
+                            None
+                        }
+                    },
                     None => None,
                 }
             };
@@ -993,6 +1020,81 @@ impl Filesystem for PhoneFs {
                 tracing::error!(%ino, %e, "setattr failed");
                 reply.error(errno_from(&e));
             }
+        }
+    }
+
+    // Extended attributes live in a session-local store (see the `xattrs` field):
+    // Finder copies `com.apple.FinderInfo` onto the destination before writing any
+    // data and aborts the whole copy (error -50) when setxattr fails, which the
+    // fuser default answered with ENOSYS.
+    fn setxattr(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        name: &OsStr,
+        value: &[u8],
+        flags: i32,
+        _position: u32,
+        reply: ReplyEmpty,
+    ) {
+        use std::os::unix::ffi::OsStrExt;
+        let key = (ino.into(), name.as_bytes().to_vec());
+        let mut store = self.xattrs.blocking_lock();
+        // XATTR_CREATE (0x1): fail if the attribute already exists.
+        if flags & 0x1 != 0 && store.contains_key(&key) {
+            reply.error(Errno::EEXIST);
+            return;
+        }
+        store.insert(key, value.to_vec());
+        reply.ok();
+    }
+
+    fn getxattr(&self, _req: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
+        use std::os::unix::ffi::OsStrExt;
+        // macOS calls it ENOATTR, Linux ENODATA (same errno semantics).
+        #[cfg(target_os = "macos")]
+        const NO_XATTR: Errno = Errno::ENOATTR;
+        #[cfg(not(target_os = "macos"))]
+        const NO_XATTR: Errno = Errno::ENODATA;
+        let store = self.xattrs.blocking_lock();
+        match store.get(&(ino.into(), name.as_bytes().to_vec())) {
+            Some(value) if size == 0 => reply.size(value.len() as u32),
+            Some(value) if (value.len() as u32) <= size => reply.data(value),
+            Some(_) => reply.error(Errno::ERANGE),
+            None => reply.error(NO_XATTR),
+        }
+    }
+
+    fn listxattr(&self, _req: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
+        let ino: u64 = ino.into();
+        let store = self.xattrs.blocking_lock();
+        let mut names: Vec<u8> = Vec::new();
+        for (key, _) in store.iter() {
+            if key.0 == ino {
+                names.extend_from_slice(&key.1);
+                names.push(0);
+            }
+        }
+        if size == 0 {
+            reply.size(names.len() as u32);
+        } else if (names.len() as u32) <= size {
+            reply.data(&names);
+        } else {
+            reply.error(Errno::ERANGE);
+        }
+    }
+
+    fn removexattr(&self, _req: &Request, ino: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        use std::os::unix::ffi::OsStrExt;
+        #[cfg(target_os = "macos")]
+        const NO_XATTR: Errno = Errno::ENOATTR;
+        #[cfg(not(target_os = "macos"))]
+        const NO_XATTR: Errno = Errno::ENODATA;
+        let mut store = self.xattrs.blocking_lock();
+        if store.remove(&(ino.into(), name.as_bytes().to_vec())).is_some() {
+            reply.ok();
+        } else {
+            reply.error(NO_XATTR);
         }
     }
 

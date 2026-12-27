@@ -2695,7 +2695,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     static weak var shared: AppDelegate?
 
     /// The daemon's log file is kept open for as long as the child lives.
-    private static var daemonLogHandle: FileHandle?
+    nonisolated(unsafe) private static var daemonLogHandle: FileHandle?
     private var mainWindow: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -2824,7 +2824,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     /// The daemon's launch arguments, derived from the app's settings.
-    static func daemonArguments() -> [String] {
+    nonisolated static func daemonArguments() -> [String] {
         var args = [String]()
         if UserDefaults.standard.bool(forKey: "allTiles") { args.append("--all-tiles") }
         if UserDefaults.standard.bool(forKey: "sessionLog") { args.append("--session-log") }
@@ -2847,7 +2847,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// answers. Runs off the main thread because the launch settle-check sleeps briefly.
     func startDaemonFromUI() {
         DispatchQueue.global(qos: .userInitiated).async {
-            _ = self.ensureDaemonRunning()
+            _ = Self.launchDaemonIfNeeded()
         }
     }
 
@@ -2904,6 +2904,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @discardableResult
     private func ensureDaemonRunning() -> Bool {
+        Self.launchDaemonIfNeeded()
+    }
+
+    /// The launch path behind `ensureDaemonRunning()`, callable from any thread (the
+    /// Start-daemon UI control runs it on a background queue; it only touches Bundle,
+    /// FileManager, the control socket and a spawned Process, all thread-safe).
+    @discardableResult
+    nonisolated static func launchDaemonIfNeeded() -> Bool {
         // After an update (in-app or `build.sh --install`) the old daemon and its helpers keep
         // running from the replaced bundle: same paths, older inodes, still holding the phone's
         // BLE advertisement. Restart them so this build's daemon re-advertises and its startup
@@ -2913,7 +2921,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
            let built = attrs[.modificationDate] as? Date {
             Self.stopDaemonAndHelpers(onlyStaleSince: built)
         }
-        // Short timeout: this runs on the main thread during launch.
+        // Short timeout: this may run on the main thread during launch.
         if UnixSocket.connect(path: Paths.controlSocket, timeout: 0.5) != nil { return true }
         // Prefer the daemon inside our own bundle, then PATH.
         let candidate = FileManager.default.isExecutableFile(atPath: bundledDaemon) ? bundledDaemon : "smartconnectd"

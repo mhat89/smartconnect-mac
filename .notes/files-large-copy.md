@@ -33,4 +33,23 @@ out repeatedly (kernel retries masked it for `dd`, Finder aborted with EIO/error
 write callback now also goes through `reconnecting()` — rewriting the same bytes at the same
 offset after a redial is idempotent. Controlled `dd` writes through the mount after that:
 20 MiB in 24 s and 100 MiB in 41 s, full byte counts, no write errors replied, periodic COMMIT
-observed at 64 MiB. A live 1 GB Finder copy is pending user confirmation.
+observed at 64 MiB.
+
+**Finder-specific blockers found with `--debug` mount logging** (`SMARTCONNECT_FILES_DEBUG=1`
+on the daemon makes the supervisor pass `--debug` to the mount helper):
+
+- Finder's copy sets `com.apple.FinderInfo` on the destination *before* the first write and
+  aborts the whole copy (error -50, zero-byte file) when setxattr fails; fuser's default
+  replies ENOSYS. xattrs are now served from a session-local in-memory store
+  (set/get/list/remove; ENODATA-or-ENOATTR on miss) — NFSv3 has no xattr protocol and the
+  phone ignores them.
+- Browsing hung forever in STATFS: only READ/WRITE/COMMIT had RPC timeouts, so a stalled
+  LOOKUP/FSSTAT spun a FUSE thread in TLS `poll_read` indefinitely until FSKit tore the
+  session down. Every NFS RPC is now bounded (15 s, FSSTAT 5 s with fallback figures and the
+  client dropped on error so a late reply cannot desync the next caller).
+- After the phone dropped the connection at ~1.3 GB, a retry race surfaced as
+  `no NFS client` (another thread mid-reconnect) — now treated as a link failure and retried.
+  `RECONNECT_GRACE` went 10 s → 20 s so a fresh-ports handshake is not cut off mid-flight.
+
+With those, a Finder copy of the 1.5 GB DMG progressed past 1.3 GB before the phone dropped
+the session; whether it now completes end-to-end is pending user confirmation.
