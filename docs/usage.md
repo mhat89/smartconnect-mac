@@ -1046,7 +1046,12 @@ phone connects to the advertised port over pinned TLS, fetches the streaming zip
 - **macOS:** click **Send** in the menu-bar panel's quick actions, open **Home → Send files** and
   drop files/folders onto the drop target (or press **Choose files…**), or right-click
   files/folders in Finder → **Share → Smart Connect**. The Share extension hands the selected paths
-  to the app via `smartconnect://send`, which calls the daemon's `send_files`. Before calling the
+  to the app via `smartconnect://send`, which calls the daemon's `send_files`. There is also a
+  **Share Hub pill**: a small floating handle at a screen edge (click it to open the drop area,
+  drag files onto it or the area to send them). Drag the pill itself to move it anywhere — it
+  stays where you put it — or pick a dock position (top/bottom corners, top center, mid-left/
+  right) in **Settings → Share Hub**, where the pill can also be turned off entirely. The
+  menu-bar panel's **Share Hub** row toggles the drop area open/closed. Before calling the
   daemon the app checks the selection and, if it is over the 256 MB (2,048-file) limit, refuses to
   send and shows an orange **Transfer limit** warning card in **Home → Send files** plus a floating
   banner naming the selected size; choosing fewer files or splitting the transfer clears it.

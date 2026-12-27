@@ -514,6 +514,390 @@ private struct CallPanelContent: View {
     }
 }
 
+/// Where the Share Hub pill docks. `custom` means the user dragged it somewhere
+/// themselves; the stored origin then wins over any preset.
+enum ShareHubAnchor: String, CaseIterable {
+    case topCenter
+    case topLeft
+    case topRight
+    case bottomLeft
+    case bottomRight
+    case middleLeft
+    case middleRight
+    case custom
+
+    var label: String {
+        switch self {
+        case .topCenter: return "Top center"
+        case .topLeft: return "Top left"
+        case .topRight: return "Top right"
+        case .bottomLeft: return "Bottom left"
+        case .bottomRight: return "Bottom right"
+        case .middleLeft: return "Middle left"
+        case .middleRight: return "Middle right"
+        case .custom: return "Custom (dragged)"
+        }
+    }
+}
+
+/// Windows-style Share Hub: a small floating pill at the screen edge. Click it to open a
+/// drop area; drag files onto the area (or the pill) and they are sent to the phone over
+/// the existing fex sender (`FileSender`). The pill can be dragged anywhere and remembers
+/// where it was put; Settings also offers edge presets. See `.notes/share-hub-dropzone-plan.md`.
+@MainActor
+final class ShareHubController: NSObject {
+    static let shared = ShareHubController()
+
+    enum Mode {
+        case handle
+        case expanded
+        case sending
+        var size: NSSize {
+            switch self {
+            case .handle: return NSSize(width: 176, height: 34)
+            case .expanded, .sending: return NSSize(width: 356, height: 178)
+            }
+        }
+    }
+
+    private var panel: NSPanel?
+    private(set) var mode: Mode = .handle
+    private(set) var dropTargeted = false
+    private var dragStartOrigin: NSPoint?
+    private var started = false
+
+    static var isEnabled: Bool {
+        UserDefaults.standard.object(forKey: "shareHubEnabled") as? Bool ?? true
+    }
+
+    static var anchor: ShareHubAnchor {
+        let raw = UserDefaults.standard.string(forKey: "shareHubAnchor") ?? ShareHubAnchor.topCenter.rawValue
+        return ShareHubAnchor(rawValue: raw) ?? .topCenter
+    }
+
+    func start() {
+        guard !started else { return }
+        started = true
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(screenParametersChanged),
+            name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        applySettings()
+    }
+
+    /// Re-read Settings and show/hide/reposition the pill. Called on app start and
+    /// whenever the Settings toggles change.
+    func applySettings() {
+        guard Self.isEnabled else {
+            panel?.orderOut(nil)
+            return
+        }
+        let p = ensurePanel()
+        let size = mode.size
+        var origin: NSPoint
+        if Self.anchor == .custom, UserDefaults.standard.object(forKey: "shareHubOriginX") != nil {
+            origin = NSPoint(x: UserDefaults.standard.double(forKey: "shareHubOriginX"),
+                             y: UserDefaults.standard.double(forKey: "shareHubOriginY"))
+        } else {
+            origin = Self.presetOrigin(for: Self.anchor, size: size)
+        }
+        p.setFrame(NSRect(origin: origin, size: size), display: true)
+        clampToScreen(p)
+        reinstall()
+        p.orderFront(nil)
+    }
+
+    /// Move the pill to a preset anchor (Settings picker) and remember the choice.
+    func setAnchor(_ anchor: ShareHubAnchor) {
+        UserDefaults.standard.set(anchor.rawValue, forKey: "shareHubAnchor")
+        if anchor != .custom {
+            UserDefaults.standard.removeObject(forKey: "shareHubOriginX")
+            UserDefaults.standard.removeObject(forKey: "shareHubOriginY")
+        }
+        applySettings()
+    }
+
+    private func ensurePanel() -> NSPanel {
+        if let panel { return panel }
+        let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: Mode.handle.size.width, height: Mode.handle.size.height),
+                        styleMask: [.borderless, .nonactivatingPanel],
+                        backing: .buffered, defer: false)
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = true
+        p.level = .floating
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        p.isReleasedWhenClosed = false
+        panel = p
+        return p
+    }
+
+    private func reinstall() {
+        guard let panel else { return }
+        let hosting = NSHostingView(rootView: ShareHubContent(controller: self, mode: mode, targeted: dropTargeted))
+        panel.contentView = hosting
+    }
+
+    private func setMode(_ newMode: Mode) {
+        let oldSize = mode.size
+        mode = newMode
+        guard let panel else { return }
+        let newSize = newMode.size
+        if newSize != oldSize {
+            // Grow/shrink keeping the edges nearest the screen edge fixed.
+            let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+            var origin = panel.frame.origin
+            if panel.frame.midY >= screen.midY {
+                origin.y = panel.frame.maxY - newSize.height
+            }
+            if panel.frame.midX >= screen.midX {
+                origin.x = panel.frame.maxX - newSize.width
+            }
+            panel.setFrame(NSRect(origin: origin, size: newSize), display: true)
+            clampToScreen(panel)
+        }
+        reinstall()
+    }
+
+    func toggleExpanded() {
+        setMode(mode == .handle ? .expanded : .handle)
+    }
+
+    func setDropTargeted(_ targeted: Bool) {
+        guard targeted != dropTargeted else { return }
+        dropTargeted = targeted
+        reinstall()
+    }
+
+    /// Files dropped onto the pill/area: hand them to the existing fex sender (which
+    /// does the size/count preflight and banners), show a sending state, then collapse.
+    func handleDrop(urls: [URL]) {
+        let paths = urls.map(\.path).filter { !$0.isEmpty }
+        guard !paths.isEmpty else { return }
+        dropTargeted = false
+        setMode(.sending)
+        FileSender.shared.send(paths: paths)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+            guard let self, self.mode == .sending else { return }
+            self.setMode(.handle)
+        }
+    }
+
+    // MARK: - Pill dragging (moved by the content's DragGesture)
+
+    func dragBegan() {
+        if dragStartOrigin == nil { dragStartOrigin = panel?.frame.origin }
+    }
+
+    func dragMoved(translation: CGSize) {
+        guard let panel, let start = dragStartOrigin else { return }
+        // SwiftUI translation is y-down; AppKit origins are y-up.
+        panel.setFrameOrigin(NSPoint(x: start.x + translation.width, y: start.y - translation.height))
+    }
+
+    func dragEnded(translation: CGSize) {
+        guard let panel else { return }
+        dragStartOrigin = nil
+        let moved = abs(translation.width) + abs(translation.height)
+        if moved < 6 {
+            toggleExpanded()
+            return
+        }
+        // Remember the new spot as a custom position.
+        UserDefaults.standard.set(panel.frame.origin.x, forKey: "shareHubOriginX")
+        UserDefaults.standard.set(panel.frame.origin.y, forKey: "shareHubOriginY")
+        UserDefaults.standard.set(ShareHubAnchor.custom.rawValue, forKey: "shareHubAnchor")
+        NotificationCenter.default.post(name: Notification.Name("shareHubAnchorChanged"), object: nil)
+    }
+
+    @objc private func screenParametersChanged() {
+        guard Self.isEnabled, let panel, panel.isVisible else { return }
+        if Self.anchor != .custom {
+            let origin = Self.presetOrigin(for: Self.anchor, size: panel.frame.size)
+            panel.setFrameOrigin(origin)
+        }
+        clampToScreen(panel)
+    }
+
+    private func clampToScreen(_ p: NSPanel) {
+        let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        var origin = p.frame.origin
+        origin.x = min(max(origin.x, screen.minX + 4), max(screen.minX + 4, screen.maxX - p.frame.width - 4))
+        origin.y = min(max(origin.y, screen.minY + 4), max(screen.minY + 4, screen.maxY - p.frame.height - 4))
+        if origin != p.frame.origin { p.setFrameOrigin(origin) }
+    }
+
+    private static func presetOrigin(for anchor: ShareHubAnchor, size: NSSize) -> NSPoint {
+        let vf = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let m: CGFloat = 12
+        let x: CGFloat
+        switch anchor {
+        case .topLeft, .bottomLeft, .middleLeft: x = vf.minX + m
+        case .topRight, .bottomRight, .middleRight: x = vf.maxX - size.width - m
+        default: x = vf.midX - size.width / 2
+        }
+        let y: CGFloat
+        switch anchor {
+        case .topCenter, .topLeft, .topRight: y = vf.maxY - size.height - 6
+        case .bottomLeft, .bottomRight: y = vf.minY + m
+        case .middleLeft, .middleRight: y = vf.midY - size.height / 2
+        default: y = vf.maxY - size.height - 6
+        }
+        return NSPoint(x: x, y: y)
+    }
+}
+
+private struct ShareHubContent: View {
+    let controller: ShareHubController
+    let mode: ShareHubController.Mode
+    let targeted: Bool
+
+    var body: some View {
+        switch mode {
+        case .handle:
+            pill
+        case .expanded:
+            dropArea
+        case .sending:
+            sendingCard
+        }
+    }
+
+    private var dragGesture: some Gesture {
+        DragGesture(minimumDistance: 0)
+            .onChanged { value in
+                controller.dragBegan()
+                controller.dragMoved(translation: value.translation)
+            }
+            .onEnded { value in controller.dragEnded(translation: value.translation) }
+    }
+
+    private var pill: some View {
+        HStack(spacing: 7) {
+            Image(systemName: "square.and.arrow.up")
+                .font(.system(size: 13, weight: .semibold))
+            Text("Share Hub")
+                .font(.system(size: 13, weight: .semibold))
+            Image(systemName: "chevron.up")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(.secondary)
+        }
+        .foregroundStyle(.primary)
+        .padding(.horizontal, 14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12)))
+        .contentShape(Capsule())
+        .gesture(dragGesture)
+        .onDrop(of: [UTType.fileURL], delegate: ShareHubDropDelegate(controller: controller))
+        .help("Click to open the drop area — drag the pill to move it, drop files on it to send them to your phone")
+    }
+
+    private var dropArea: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "square.and.arrow.up")
+                    .font(.system(size: 13, weight: .semibold))
+                Text("Share Hub")
+                    .font(.system(size: 13, weight: .semibold))
+                Spacer()
+                Button { controller.toggleExpanded() } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 11, weight: .bold))
+                }
+                .buttonStyle(.plain)
+                .help("Close the drop area (or drag this header to move the pill)")
+            }
+            .gesture(dragGesture)
+            ZStack {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(targeted ? Color.accentColor : Color.secondary.opacity(0.5),
+                                  style: StrokeStyle(lineWidth: targeted ? 2.5 : 1.5, dash: [7, 5]))
+                VStack(spacing: 6) {
+                    Image(systemName: "tray.and.arrow.down")
+                        .font(.system(size: 26, weight: .medium))
+                        .foregroundStyle(targeted ? Color.accentColor : Color.secondary)
+                    Text("Drop files to send to your phone")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.primary)
+                    Text("Same limits as the Send button (256 MB, 2,048 files per transfer)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(12)
+            }
+            .frame(maxHeight: .infinity)
+            .background(targeted ? Color.accentColor.opacity(0.10) : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .onDrop(of: [UTType.fileURL], delegate: ShareHubDropDelegate(controller: controller))
+        }
+        .padding(12)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.primary.opacity(0.12)))
+    }
+
+    private var sendingCard: some View {
+        VStack(spacing: 8) {
+            ProgressView().controlSize(.regular)
+            Text("Sending to phone…")
+                .font(.system(size: 13, weight: .medium))
+            Text("The phone confirms receipt; watch for the banner.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.primary.opacity(0.12)))
+    }
+}
+
+/// Loads dropped file URLs off item providers and forwards them to the controller.
+@MainActor
+private final class ShareHubDropDelegate: NSObject, DropDelegate {
+    weak var controller: ShareHubController?
+
+    init(controller: ShareHubController) {
+        self.controller = controller
+    }
+
+    func validateDrop(info: DropInfo) -> DropProposal? {
+        info.hasItemsConforming(to: [UTType.fileURL]) ? DropProposal(operation: .copy) : nil
+    }
+
+    func dropEntered(info: DropInfo) -> Bool {
+        controller?.setDropTargeted(true)
+        // Dragging over the collapsed pill should open the area to drop onto.
+        if controller?.mode == .handle { controller?.toggleExpanded() }
+        return true
+    }
+
+    func dropExited(info: DropInfo) {
+        controller?.setDropTargeted(false)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        let providers = info.itemProviders(for: [UTType.fileURL])
+        guard !providers.isEmpty else { return false }
+        var urls: [URL] = []
+        let lock = NSLock()
+        let group = DispatchGroup()
+        for provider in providers {
+            group.enter()
+            _ = provider.loadObject(ofClass: NSURL.self) { object, _ in
+                if let url = object as? URL {
+                    lock.lock()
+                    urls.append(url)
+                    lock.unlock()
+                }
+                group.leave()
+            }
+        }
+        group.notify(queue: .main) { [weak self] in
+            self?.controller?.handleDrop(urls: urls)
+        }
+        return true
+    }
+}
+
 /// Liquid Glass background for the call banners: native Liquid Glass on macOS 26+, vibrant
 /// material on older releases, with a clear (invisible) edge instead of an opaque outline. The
 /// shadow comes from the panel's own `hasShadow` (a system shadow); drawing a SwiftUI `.shadow`
@@ -2737,6 +3121,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // The menu-bar in-call pill owns the same states (it shows nothing in the menu bar
         // until a call is ringing or ongoing).
         CallMenuBarController.shared.start()
+        // Share Hub pill: the floating drop handle (shown only while enabled in Settings).
+        ShareHubController.shared.start()
         // A fresh check against GitHub's releases runs shortly after launch; a newer release
         // opens the update prompt (same check the Updates page re-runs by hand).
         UpdateChecker.shared.checkOnLaunch()
@@ -3065,6 +3451,12 @@ struct MenuContent: View {
                 if !daemon.online {
                     MenuRowButton(title: "Start daemon", icon: "play.circle") {
                         daemon.startDaemon()
+                    }
+                }
+                if ShareHubController.isEnabled {
+                    MenuRowButton(title: "Share Hub", icon: "square.and.arrow.up") {
+                        ShareHubController.shared.toggleExpanded()
+                        ShareHubController.shared.applySettings()
                     }
                 }
                 MenuRowButton(title: "Open Smart Connect", icon: "macwindow") {
@@ -10756,6 +11148,27 @@ struct SettingsView: View {
             UserDefaults.standard.set(newValue, forKey: "showInDock")
         }
     }
+    fileprivate var _shareHubEnabled: State<Bool> = State(
+        initialValue: UserDefaults.standard.object(forKey: "shareHubEnabled") as? Bool ?? true)
+    private var shareHubEnabled: Bool {
+        get { _shareHubEnabled.wrappedValue }
+        nonmutating set {
+            _shareHubEnabled.wrappedValue = newValue
+            UserDefaults.standard.set(newValue, forKey: "shareHubEnabled")
+            ShareHubController.shared.applySettings()
+        }
+    }
+    fileprivate var _shareHubAnchor: State<String> = State(
+        initialValue: UserDefaults.standard.string(forKey: "shareHubAnchor") ?? ShareHubAnchor.topCenter.rawValue)
+    private var shareHubAnchor: String {
+        get { _shareHubAnchor.wrappedValue }
+        nonmutating set {
+            _shareHubAnchor.wrappedValue = newValue
+            if let anchor = ShareHubAnchor(rawValue: newValue) {
+                ShareHubController.shared.setAnchor(anchor)
+            }
+        }
+    }
     fileprivate var _appearance: State<String> = State(initialValue: AppAppearance.current)
     private var appearance: String {
         get { _appearance.wrappedValue }
@@ -11029,6 +11442,20 @@ struct SettingsView: View {
                         AppDelegate.shared?.restartDaemon()
                     }
                 Text("Shows every tile the phone can draw — Screen share, Mobile desktop, Webcam, App streaming, Clipboard sync, Cross Control, PC lock and Hotspot. Taps of features this port can't answer wait about 20 s on the phone and time out; the mobile-desktop tile may trigger a screen-capture consent prompt. Takes effect when the daemon restarts.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Section("Share Hub") {
+                Toggle("Show Share Hub pill", isOn: Binding(
+                    get: { shareHubEnabled }, set: { shareHubEnabled = $0 }))
+                Picker("Pill position", selection: Binding(
+                    get: { shareHubAnchor }, set: { shareHubAnchor = $0 })) {
+                    ForEach(ShareHubAnchor.allCases, id: \.self) { anchor in
+                        Text(anchor.label).tag(anchor.rawValue)
+                    }
+                }
+                .disabled(!shareHubEnabled)
+                Text("The pill floats at the chosen screen edge: click it to open the drop area, drag files onto it to send them to your phone, or drag the pill itself to move it anywhere (it then stays where you put it as “Custom”).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

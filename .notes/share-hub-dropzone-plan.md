@@ -1,6 +1,7 @@
 # Plan: Share Hub drop zone (Windows-style floating drop panel)
 
-Status: **plan only — no code changed.** Discussion basis: the Windows companion shows a
+Status: **Phase 1 implemented** (pill + drop area + Settings position/disable); phases 2–3
+remain future work. Discussion basis: the Windows companion shows a
 Share Hub pill at the top-center of the screen; clicking it opens a drop area; files dragged
 onto it are sent to the phone over fex (service 2). This plan recreates that UX on macOS
 using machinery the fork already has, plus an optional second phase for the phone-initiated
