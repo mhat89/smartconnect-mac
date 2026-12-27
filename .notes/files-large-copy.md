@@ -51,5 +51,7 @@ on the daemon makes the supervisor pass `--debug` to the mount helper):
   `no NFS client` (another thread mid-reconnect) — now treated as a link failure and retried.
   `RECONNECT_GRACE` went 10 s → 20 s so a fresh-ports handshake is not cut off mid-flight.
 
-With those, a Finder copy of the 1.5 GB DMG progressed past 1.3 GB before the phone dropped
-the session; whether it now completes end-to-end is pending user confirmation.
+With those, a Finder copy of the 1.5 GB DMG completed end-to-end — the destination file on
+the phone measured exactly the source size (1,529,636,825 bytes). It is slow (~2.7 MB/s:
+1 MiB FUSE writes split into 256 KiB NFS chunks at phone RTT, COMMIT every 64 MiB) but
+nothing dropped or restarted during the transfer.
