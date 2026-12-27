@@ -514,30 +514,35 @@ private struct CallPanelContent: View {
     }
 }
 
-/// Where the Share Hub pill docks. `custom` means the user dragged it somewhere
-/// themselves; the stored origin then wins over any preset.
+/// Settings presets for where the Share Hub pill docks. The pill only ever sits flush
+/// against the top, left or right screen edge (never floating mid-screen); dragging it
+/// slides it along edges and it snaps to the nearest edge on release. `edgeCustom`
+/// means the stored edge+offset does not match any preset (the user dragged it there).
 enum ShareHubAnchor: String, CaseIterable {
-    case topCenter
     case topLeft
+    case topCenter
     case topRight
-    case bottomLeft
-    case bottomRight
     case middleLeft
     case middleRight
-    case custom
+    case edgeCustom
 
     var label: String {
         switch self {
-        case .topCenter: return "Top center"
         case .topLeft: return "Top left"
+        case .topCenter: return "Top center"
         case .topRight: return "Top right"
-        case .bottomLeft: return "Bottom left"
-        case .bottomRight: return "Bottom right"
-        case .middleLeft: return "Middle left"
-        case .middleRight: return "Middle right"
-        case .custom: return "Custom (dragged)"
+        case .middleLeft: return "Left (middle)"
+        case .middleRight: return "Right (middle)"
+        case .edgeCustom: return "Custom (dragged along edge)"
         }
     }
+}
+
+/// Which screen edge the Share Hub pill sticks to.
+enum ShareHubEdge: String {
+    case top
+    case left
+    case right
 }
 
 /// Windows-style Share Hub: a small floating pill at the screen edge. Click it to open a
@@ -563,16 +568,46 @@ final class ShareHubController: NSObject {
     private var panel: NSPanel?
     private(set) var mode: Mode = .handle
     private(set) var dropTargeted = false
-    private var dragStartOrigin: NSPoint?
     private var started = false
 
     static var isEnabled: Bool {
         UserDefaults.standard.object(forKey: "shareHubEnabled") as? Bool ?? true
     }
 
-    static var anchor: ShareHubAnchor {
-        let raw = UserDefaults.standard.string(forKey: "shareHubAnchor") ?? ShareHubAnchor.topCenter.rawValue
-        return ShareHubAnchor(rawValue: raw) ?? .topCenter
+    /// The edge the pill sticks to (top by default) and its offset along that edge,
+    /// measured from the edge's start (left for top, bottom for left/right), in points.
+    static var dockEdge: ShareHubEdge {
+        let raw = UserDefaults.standard.string(forKey: "shareHubDockEdge") ?? ShareHubEdge.top.rawValue
+        return ShareHubEdge(rawValue: raw) ?? .top
+    }
+
+    static var dockOffset: Double {
+        UserDefaults.standard.object(forKey: "shareHubDockOffset") as? Double ?? -1
+    }
+
+    private static func setDock(edge: ShareHubEdge, offset: Double) {
+        UserDefaults.standard.set(edge.rawValue, forKey: "shareHubDockEdge")
+        UserDefaults.standard.set(offset, forKey: "shareHubDockOffset")
+        NotificationCenter.default.post(name: Notification.Name("shareHubAnchorChanged"), object: nil)
+    }
+
+    /// Which Settings preset the current dock matches (or `.edgeCustom` after a drag).
+    static func currentPreset(size: NSSize = Mode.handle.size) -> ShareHubAnchor {
+        let vf = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let span: Double = dockEdge == .top ? Double(vf.width - size.width) : Double(vf.height - size.height)
+        let offset = dockOffset < 0 ? span / 2 : dockOffset
+        let tol: Double = 24
+        switch dockEdge {
+        case .top:
+            if abs(offset - Double(ShareHubController.edgeMargin)) <= tol { return .topLeft }
+            if abs(offset - Double(vf.width / 2 - size.width / 2)) <= tol { return .topCenter }
+            if abs(offset - Double(vf.width - size.width - ShareHubController.edgeMargin)) <= tol { return .topRight }
+        case .left:
+            if abs(offset - Double(vf.height / 2 - size.height / 2)) <= tol { return .middleLeft }
+        case .right:
+            if abs(offset - Double(vf.height / 2 - size.height / 2)) <= tol { return .middleRight }
+        }
+        return .edgeCustom
     }
 
     func start() {
@@ -593,25 +628,25 @@ final class ShareHubController: NSObject {
         }
         let p = ensurePanel()
         let size = mode.size
-        var origin: NSPoint
-        if Self.anchor == .custom, UserDefaults.standard.object(forKey: "shareHubOriginX") != nil {
-            origin = NSPoint(x: UserDefaults.standard.double(forKey: "shareHubOriginX"),
-                             y: UserDefaults.standard.double(forKey: "shareHubOriginY"))
-        } else {
-            origin = Self.presetOrigin(for: Self.anchor, size: size)
-        }
+        let origin = Self.dockOrigin(size: size)
         p.setFrame(NSRect(origin: origin, size: size), display: true)
         clampToScreen(p)
         reinstall()
         p.orderFront(nil)
     }
 
-    /// Move the pill to a preset anchor (Settings picker) and remember the choice.
+    /// Move the pill to a preset dock position (Settings picker) and remember it.
     func setAnchor(_ anchor: ShareHubAnchor) {
-        UserDefaults.standard.set(anchor.rawValue, forKey: "shareHubAnchor")
-        if anchor != .custom {
-            UserDefaults.standard.removeObject(forKey: "shareHubOriginX")
-            UserDefaults.standard.removeObject(forKey: "shareHubOriginY")
+        let size = Mode.handle.size
+        let vf = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let m = Double(Self.edgeMargin)
+        switch anchor {
+        case .topLeft: Self.setDock(edge: .top, offset: m)
+        case .topCenter: Self.setDock(edge: .top, offset: Double(vf.width / 2 - size.width / 2))
+        case .topRight: Self.setDock(edge: .top, offset: Double(vf.width - size.width) - m)
+        case .middleLeft: Self.setDock(edge: .left, offset: Double(vf.height / 2 - size.height / 2))
+        case .middleRight: Self.setDock(edge: .right, offset: Double(vf.height / 2 - size.height / 2))
+        case .edgeCustom: break
         }
         applySettings()
     }
@@ -683,38 +718,76 @@ final class ShareHubController: NSObject {
     }
 
     // MARK: - Pill dragging (moved by the content's DragGesture)
+    //
+    // The panel is positioned from the global mouse location, not the gesture's
+    // translation: the content view moves with the panel, so view-relative
+    // translation drifts and the pill lags/leads the cursor. `grabOffset` is the
+    // distance from the panel origin to the mouse when the drag started.
+
+    private var grabOffset: NSPoint?
+    private var dragStartMouse: NSPoint?
 
     func dragBegan() {
-        if dragStartOrigin == nil { dragStartOrigin = panel?.frame.origin }
+        guard grabOffset == nil, let panel else { return }
+        let mouse = NSEvent.mouseLocation
+        grabOffset = NSPoint(x: mouse.x - panel.frame.origin.x, y: mouse.y - panel.frame.origin.y)
+        dragStartMouse = mouse
     }
 
-    func dragMoved(translation: CGSize) {
-        guard let panel, let start = dragStartOrigin else { return }
-        // SwiftUI translation is y-down; AppKit origins are y-up.
-        panel.setFrameOrigin(NSPoint(x: start.x + translation.width, y: start.y - translation.height))
+    func dragMoved() {
+        guard let panel, let grab = grabOffset else { return }
+        let mouse = NSEvent.mouseLocation
+        panel.setFrameOrigin(NSPoint(x: mouse.x - grab.x, y: mouse.y - grab.y))
+        clampToScreen(panel)
     }
 
-    func dragEnded(translation: CGSize) {
+    func dragEnded() {
         guard let panel else { return }
-        dragStartOrigin = nil
-        let moved = abs(translation.width) + abs(translation.height)
+        let startMouse = dragStartMouse
+        grabOffset = nil
+        dragStartMouse = nil
+        let mouse = NSEvent.mouseLocation
+        let moved: CGFloat = startMouse.map { hypot(mouse.x - $0.x, mouse.y - $0.y) } ?? 0
         if moved < 6 {
             toggleExpanded()
             return
         }
-        // Remember the new spot as a custom position.
-        UserDefaults.standard.set(panel.frame.origin.x, forKey: "shareHubOriginX")
-        UserDefaults.standard.set(panel.frame.origin.y, forKey: "shareHubOriginY")
-        UserDefaults.standard.set(ShareHubAnchor.custom.rawValue, forKey: "shareHubAnchor")
-        NotificationCenter.default.post(name: Notification.Name("shareHubAnchorChanged"), object: nil)
+        snapToNearestEdge(panel)
+    }
+
+    /// Dock the pill flush against whichever edge (top/left/right) its center is
+    /// closest to, keeping its position along that edge, and remember the dock.
+    private func snapToNearestEdge(_ panel: NSPanel) {
+        let vf = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let center = NSPoint(x: panel.frame.midX, y: panel.frame.midY)
+        let dTop = vf.maxY - center.y
+        let dLeft = center.x - vf.minX
+        let dRight = vf.maxX - center.x
+        let m = Double(Self.edgeMargin)
+        let edge: ShareHubEdge
+        let offset: Double
+        if dTop <= dLeft && dTop <= dRight {
+            edge = .top
+            offset = Double(center.x - vf.minX - panel.frame.width / 2)
+        } else if dLeft <= dRight {
+            edge = .left
+            offset = Double(center.y - vf.minY - panel.frame.height / 2)
+        } else {
+            edge = .right
+            offset = Double(center.y - vf.minY - panel.frame.height / 2)
+        }
+        Self.setDock(edge: edge, offset: offset)
+        let target = Self.dockOrigin(size: panel.frame.size)
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.18
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            panel.animator().setFrameOrigin(target)
+        }
     }
 
     @objc private func screenParametersChanged() {
         guard Self.isEnabled, let panel, panel.isVisible else { return }
-        if Self.anchor != .custom {
-            let origin = Self.presetOrigin(for: Self.anchor, size: panel.frame.size)
-            panel.setFrameOrigin(origin)
-        }
+        panel.setFrameOrigin(Self.dockOrigin(size: panel.frame.size))
         clampToScreen(panel)
     }
 
@@ -726,23 +799,28 @@ final class ShareHubController: NSObject {
         if origin != p.frame.origin { p.setFrameOrigin(origin) }
     }
 
-    private static func presetOrigin(for anchor: ShareHubAnchor, size: NSSize) -> NSPoint {
+    /// Inset from the docked screen edge (keeps the pill's shadow visible).
+    static let edgeMargin: CGFloat = 8
+
+    /// Origin for the stored dock (edge + offset along it), clamped to the screen.
+    /// An unset offset (-1) means centered along the edge.
+    private static func dockOrigin(size: NSSize) -> NSPoint {
         let vf = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
-        let m: CGFloat = 12
-        let x: CGFloat
-        switch anchor {
-        case .topLeft, .bottomLeft, .middleLeft: x = vf.minX + m
-        case .topRight, .bottomRight, .middleRight: x = vf.maxX - size.width - m
-        default: x = vf.midX - size.width / 2
+        let m = edgeMargin
+        switch dockEdge {
+        case .top:
+            let span = max(0, vf.width - size.width)
+            let off = dockOffset < 0 ? span / 2 : min(max(CGFloat(dockOffset), m), max(m, span - m))
+            return NSPoint(x: vf.minX + off, y: vf.maxY - size.height - m)
+        case .left:
+            let span = max(0, vf.height - size.height)
+            let off = dockOffset < 0 ? span / 2 : min(max(CGFloat(dockOffset), m), max(m, span - m))
+            return NSPoint(x: vf.minX + m, y: vf.minY + off)
+        case .right:
+            let span = max(0, vf.height - size.height)
+            let off = dockOffset < 0 ? span / 2 : min(max(CGFloat(dockOffset), m), max(m, span - m))
+            return NSPoint(x: vf.maxX - size.width - m, y: vf.minY + off)
         }
-        let y: CGFloat
-        switch anchor {
-        case .topCenter, .topLeft, .topRight: y = vf.maxY - size.height - 6
-        case .bottomLeft, .bottomRight: y = vf.minY + m
-        case .middleLeft, .middleRight: y = vf.midY - size.height / 2
-        default: y = vf.maxY - size.height - 6
-        }
-        return NSPoint(x: x, y: y)
     }
 }
 
@@ -764,11 +842,11 @@ private struct ShareHubContent: View {
 
     private var dragGesture: some Gesture {
         DragGesture(minimumDistance: 0)
-            .onChanged { value in
+            .onChanged { _ in
                 controller.dragBegan()
-                controller.dragMoved(translation: value.translation)
+                controller.dragMoved()
             }
-            .onEnded { value in controller.dragEnded(translation: value.translation) }
+            .onEnded { _ in controller.dragEnded() }
     }
 
     private var pill: some View {
@@ -789,7 +867,7 @@ private struct ShareHubContent: View {
         .contentShape(Capsule())
         .gesture(dragGesture)
         .onDrop(of: [UTType.fileURL], delegate: ShareHubDropDelegate(controller: controller))
-        .help("Click to open the drop area — drag the pill to move it, drop files on it to send them to your phone")
+        .help("Click to open the drop area — drag the pill along a screen edge to move it, drop files on it to send them to your phone")
     }
 
     private var dropArea: some View {
@@ -11159,7 +11237,7 @@ struct SettingsView: View {
         }
     }
     fileprivate var _shareHubAnchor: State<String> = State(
-        initialValue: UserDefaults.standard.string(forKey: "shareHubAnchor") ?? ShareHubAnchor.topCenter.rawValue)
+        initialValue: ShareHubController.currentPreset().rawValue)
     private var shareHubAnchor: String {
         get { _shareHubAnchor.wrappedValue }
         nonmutating set {
@@ -11455,7 +11533,7 @@ struct SettingsView: View {
                     }
                 }
                 .disabled(!shareHubEnabled)
-                Text("The pill floats at the chosen screen edge: click it to open the drop area, drag files onto it to send them to your phone, or drag the pill itself to move it anywhere (it then stays where you put it as “Custom”).")
+                Text("The pill always sticks to a screen edge (top, left or right — never mid-screen): click it to open the drop area, drag files onto it to send them to your phone, or drag the pill along an edge to reposition it; it snaps flush to the nearest edge when you let go.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -11509,6 +11587,9 @@ struct SettingsView: View {
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
         .padding(embedded ? 0 : 8)
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("shareHubAnchorChanged"))) { _ in
+            _shareHubAnchor.wrappedValue = ShareHubController.currentPreset().rawValue
+        }
     }
 }
 

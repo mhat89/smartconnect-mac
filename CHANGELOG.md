@@ -10,12 +10,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The READM
 
 ### Added
 
-- macOS Share Hub pill: a small floating handle at a screen edge (top-center by default).
-  Click it to open a drop area and drag files onto it to send them to the phone over the
-  existing fex sender; dragging over the pill opens the area too. The pill can be dragged
-  anywhere and stays where it was put, or docked to top-left/top-right/bottom-left/
-  bottom-right/mid-left/mid-right from **Settings → Share Hub**, where it can also be
-  disabled. The menu-bar panel gains a **Share Hub** row to toggle the drop area.
+- macOS Share Hub pill: a small floating handle stuck flush to a screen edge (top-center by
+  default). Click it to open a drop area and drag files onto it to send them to the phone over
+  the existing fex sender; dragging over the pill opens the area too. The pill tracks the
+  cursor 1:1 while being dragged and snaps flush to the top/left/right edge on release (it
+  never floats mid-screen), sliding freely along that edge; **Settings → Share Hub** offers
+  presets (top-left/center/right, middle-left/right) and an enable/disable switch. The
+  menu-bar panel gains a **Share Hub** row to toggle the drop area.
 - macOS files mount: large copies (>100 MB) no longer tear the mount down mid-copy ("the device
   disappeared" in Finder, then a phantom volume answering ENXIO). Every NFS RPC is now bounded
   (15 s, 30 s for COMMIT) with the desynced connection dropped and redialed instead of blocking
