@@ -604,7 +604,7 @@ final class ShareHubController: NSObject {
 
     /// Which Settings preset the current dock matches (or `.edgeCustom` after a drag).
     static func currentPreset(size: NSSize = Mode.handle.size) -> ShareHubAnchor {
-        let vf = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let vf = visibleFrame
         let span: Double = dockEdge == .top ? Double(vf.width - size.width) : Double(vf.height - size.height)
         let offset = dockOffset < 0 ? span / 2 : dockOffset
         let tol: Double = 24
@@ -649,7 +649,7 @@ final class ShareHubController: NSObject {
     /// Move the pill to a preset dock position (Settings picker) and remember it.
     func setAnchor(_ anchor: ShareHubAnchor) {
         let size = Mode.handle.size
-        let vf = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let vf = Self.visibleFrame
         let m = Double(Self.edgeMargin)
         switch anchor {
         case .topLeft: Self.setDock(edge: .top, offset: m)
@@ -781,7 +781,7 @@ final class ShareHubController: NSObject {
     /// Dock the pill flush against whichever edge (top/left/right) its center is
     /// closest to, keeping its position along that edge, and remember the dock.
     private func snapToNearestEdge(_ panel: NSPanel) {
-        let vf = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let vf = Self.visibleFrame
         let center = NSPoint(x: panel.frame.midX, y: panel.frame.midY)
         let dTop = vf.maxY - center.y
         let dLeft = center.x - vf.minX
@@ -819,7 +819,7 @@ final class ShareHubController: NSObject {
     }
 
     private func clampToScreen(_ p: NSPanel) {
-        let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let screen = Self.visibleFrame
         var origin = p.frame.origin
         origin.x = min(max(origin.x, screen.minX + 4), max(screen.minX + 4, screen.maxX - p.frame.width - 4))
         origin.y = min(max(origin.y, screen.minY + 4), max(screen.minY + 4, screen.maxY - p.frame.height - 4))
@@ -829,10 +829,27 @@ final class ShareHubController: NSObject {
     /// Inset from the docked screen edge (keeps the pill's shadow visible).
     static let edgeMargin: CGFloat = 8
 
+    /// Visible frame of the screen the pill belongs to. `NSScreen.main` is nil
+    /// whenever this accessory app has no key window (the common case while the
+    /// user interacts with other apps), which sent every position computation to
+    /// the 1280×800 fallback rect — the pill jumped mid-screen on expand. Prefer
+    /// the panel's own screen, then the screen containing the mouse.
+    static var visibleFrame: NSRect {
+        if let panel = shared.panel, let screen = panel.screen {
+            return screen.visibleFrame
+        }
+        let mouse = NSEvent.mouseLocation
+        if let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) {
+            return screen.visibleFrame
+        }
+        return NSScreen.main?.visibleFrame ?? NSScreen.screens.first?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+    }
+
     /// Origin for the stored dock (edge + offset along it), clamped to the screen.
     /// An unset offset (-1) means centered along the edge.
     private static func dockOrigin(size: NSSize) -> NSPoint {
-        let vf = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let vf = visibleFrame
         let m = edgeMargin
         switch dockEdge {
         case .top:
