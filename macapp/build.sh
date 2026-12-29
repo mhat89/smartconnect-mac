@@ -277,7 +277,14 @@ build_arch() {
     codesign --force --sign - --identifier "$BUNDLE_ID.share" \
         --entitlements "$ROOT/macapp/ShareExtension.entitlements" \
         "$appex"
-    codesign --force --sign - --identifier "$BUNDLE_ID" "$app"
+    # Pin the designated requirement to the bundle ID only: with plain ad-hoc signing the
+    # DR embeds the cdhash, so every rebuild changed the app's code identity and macOS
+    # TCC (Accessibility for Cross Control) dropped the grant, forcing a manual
+    # remove/re-add in Settings after each build. An identifier-only DR survives
+    # rebuilds (any ad-hoc binary claiming this bundle ID also matches — acceptable for
+    # a locally built app). Apply it on the bundle seal, which signs the main binary.
+    codesign --force --sign - --identifier "$BUNDLE_ID" \
+        --requirements "=designated => identifier \"$BUNDLE_ID\"" "$app"
     codesign --verify --deep --strict "$app"
 
     # Refresh Launch Services so the icon, bundle id, and Share extension are picked up after rebuilding.
