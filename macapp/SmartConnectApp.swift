@@ -580,13 +580,14 @@ final class ShareHubController: NSObject {
             let base = Mode.handle.size
             return Self.dockEdge == .top ? base : NSSize(width: base.height, height: base.width)
         case .expanded:
-            if pending.isEmpty && catalogVisibleCount == 0 {
+            if pending.isEmpty && staged.isEmpty && catalogVisibleCount == 0 {
                 return Mode.expanded.size
             }
-            let pRows = min(max(pending.count, 0), 5)
-            let cRows = min(max(catalogVisibleCount, 0), 4)
-            let height = CGFloat(min(520, max(240, 210 + pRows * 36 + (catalogVisibleCount > 0 ? 34 + cRows * 36 : 0))))
-            return NSSize(width: Mode.expanded.size.width, height: height)
+            var height = 150
+            if !pending.isEmpty { height += min(pending.count, 5) * 36 + 40 }
+            if !staged.isEmpty { height += min(staged.count, 4) * 36 + 64 }
+            if catalogVisibleCount > 0 { height += min(catalogVisibleCount, 4) * 36 + 64 }
+            return NSSize(width: Mode.expanded.size.width, height: CGFloat(min(640, max(240, height))))
         case .sending:
             return Mode.sending.size
         }
@@ -603,6 +604,35 @@ final class ShareHubController: NSObject {
 
     var catalogVisibleCount: Int {
         catalog.filter { !catalogHidden.contains($0.path) }.count
+    }
+
+    /// Files staged in the phone's Share Hub list (svc 168 cmd 2001/2002 sync),
+    /// with absolute `/sdcard/...` paths.
+    private(set) var staged: [(fileId: String, name: String, path: String, size: UInt64)] = []
+    private(set) var stagedChecked: Set<String> = []
+
+    func toggleStagedChecked(_ fileId: String) {
+        if stagedChecked.contains(fileId) { stagedChecked.remove(fileId) } else { stagedChecked.insert(fileId) }
+        reinstall()
+    }
+
+    /// Remove an entry from the staged list locally and on the phone (cmd 2002).
+    func unstage(_ fileId: String) {
+        stagedChecked.remove(fileId)
+        Task {
+            _ = await DaemonClient.shared.sharehubUnstage(ids: [fileId])
+            await refreshPending()
+        }
+    }
+
+    /// Download checked staged items from the mounted phone storage.
+    func downloadStagedChecked() {
+        let relPaths = staged.filter { stagedChecked.contains($0.fileId) }.map { item -> String in
+            item.path.hasPrefix("/sdcard/") ? String(item.path.dropFirst("/sdcard".count)) : item.path
+        }
+        downloadFromMount(relativePaths: relPaths) { [weak self] in
+            self?.stagedChecked.removeAll()
+        }
     }
 
     func toggleCatalogChecked(_ path: String) {
@@ -626,19 +656,25 @@ final class ShareHubController: NSObject {
     /// Download the checked catalog items from the phone's mounted storage to this
     /// Mac's receive folder (the mount is the reliable byte path here).
     func downloadCatalogChecked() {
-        let paths = Array(catalogChecked)
-        guard !paths.isEmpty else { return }
+        downloadFromMount(relativePaths: Array(catalogChecked)) { [weak self] in
+            self?.catalogChecked.removeAll()
+        }
+    }
+
+    /// Copy volume-relative paths (`/Download/x` style) from the mounted phone
+    /// storage into the receive folder, showing the sending state meanwhile.
+    func downloadFromMount(relativePaths: [String], onDone: @escaping () -> Void) {
+        guard !relativePaths.isEmpty else { return }
         setMode(.sending)
         Task {
             let reply = await DaemonClient.shared.request("files_status")
             let vol = (reply["volumes"] as? [String])?.first ?? ""
             let destDir = DaemonClient.shared.status?.receiveDir
                 ?? ("~/Downloads/Smart Connect" as NSString).expandingTildeInPath
-            let result = await Task.detached(priority: .userInitiated) { () -> (Int, Int) in
+            await Task.detached(priority: .userInitiated) {
                 let fm = FileManager.default
                 try? fm.createDirectory(atPath: destDir, withIntermediateDirectories: true)
-                var ok = 0, failed = 0
-                for path in paths {
+                for path in relativePaths {
                     let src = (vol as NSString).appendingPathComponent(path)
                     let name = (path as NSString).lastPathComponent
                     var dst = (destDir as NSString).appendingPathComponent(name)
@@ -650,17 +686,10 @@ final class ShareHubController: NSObject {
                         dst = (destDir as NSString).appendingPathComponent(renamed)
                         n += 1
                     }
-                    do {
-                        try fm.copyItem(atPath: src, toPath: dst)
-                        ok += 1
-                    } catch {
-                        failed += 1
-                    }
+                    try? fm.copyItem(atPath: src, toPath: dst)
                 }
-                return (ok, failed)
             }.value
-            _ = result
-            catalogChecked.removeAll()
+            onDone()
             setMode(.handle)
             await refreshPending()
         }
@@ -709,19 +738,30 @@ final class ShareHubController: NSObject {
                 let size = (row["size"] as? NSNumber)?.uint64Value ?? 0
                 return (path: path, name: row["name"] as? String ?? (path as NSString).lastPathComponent, size: size)
             }
-        let signature = (newPending.map { "\($0.id)\($0.name)" } + newCatalog.map { "\($0.path)\($0.size)" })
+        let newStaged: [(fileId: String, name: String, path: String, size: UInt64)] =
+            (reply["staged"] as? [[String: Any]] ?? []).compactMap { row in
+                guard let fileId = row["fileId"] as? String, let path = row["path"] as? String else { return nil }
+                let size = (row["size"] as? NSNumber)?.uint64Value ?? 0
+                let name = row["name"] as? String ?? (path as NSString).lastPathComponent
+                return (fileId: fileId, name: name, path: path, size: size)
+            }
+        let signature = (newPending.map { "\($0.id)\($0.name)" } + newStaged.map { "\($0.fileId)\($0.size)" } + newCatalog.map { "\($0.path)\($0.size)" })
             .joined(separator: "|")
-        let oldSignature = (pending.map { "\($0.id)\($0.name)" } + catalog.map { "\($0.path)\($0.size)" })
+        let oldSignature = (pending.map { "\($0.id)\($0.name)" } + staged.map { "\($0.fileId)\($0.size)" } + catalog.map { "\($0.path)\($0.size)" })
             .joined(separator: "|")
         let ids = Set(newPending.map(\.id))
         let prunedChecked = checked.intersection(ids)
         let catPaths = Set(newCatalog.map(\.path))
         let prunedCatalogChecked = catalogChecked.intersection(catPaths)
-        guard signature != oldSignature || prunedChecked != checked || prunedCatalogChecked != catalogChecked else { return }
+        let stagedIds = Set(newStaged.map(\.fileId))
+        let prunedStagedChecked = stagedChecked.intersection(stagedIds)
+        guard signature != oldSignature || prunedChecked != checked || prunedCatalogChecked != catalogChecked || prunedStagedChecked != stagedChecked else { return }
         pending = newPending
         checked = prunedChecked
         catalog = newCatalog
         catalogChecked = prunedCatalogChecked
+        staged = newStaged
+        stagedChecked = prunedStagedChecked
         if mode == .expanded, let panel {
             let newSize = currentSize
             if newSize != panel.frame.size {
@@ -834,7 +874,7 @@ final class ShareHubController: NSObject {
 
     private func reinstall() {
         guard let panel else { return }
-        let hosting = NSHostingView(rootView: ShareHubContent(controller: self, mode: mode, targeted: dropTargeted, edge: Self.dockEdge, pending: pending, checked: checked, catalog: catalog.filter { !catalogHidden.contains($0.path) }, catalogChecked: catalogChecked, size: currentSize))
+        let hosting = NSHostingView(rootView: ShareHubContent(controller: self, mode: mode, targeted: dropTargeted, edge: Self.dockEdge, pending: pending, checked: checked, staged: staged, stagedChecked: stagedChecked, catalog: catalog.filter { !catalogHidden.contains($0.path) }, catalogChecked: catalogChecked, size: currentSize))
         // NSHostingView's default sizingOptions resize the window to the
         // content's ideal size (176pt wide for the rotated pill capsule),
         // which left the visual pill floating ~71pt from the docked edge
@@ -1313,6 +1353,8 @@ private struct ShareHubContent: View {
     let edge: ShareHubEdge
     let pending: [(id: String, name: String, ageSec: Int)]
     let checked: Set<String>
+    let staged: [(fileId: String, name: String, path: String, size: UInt64)]
+    let stagedChecked: Set<String>
     let catalog: [(path: String, name: String, size: UInt64)]
     let catalogChecked: Set<String>
     /// The panel size for this mode/edge. Pinning the root to it keeps the
@@ -1375,7 +1417,7 @@ private struct ShareHubContent: View {
 
     @ViewBuilder
     private var expandedBody: some View {
-        if pending.isEmpty && catalog.isEmpty {
+        if pending.isEmpty && staged.isEmpty && catalog.isEmpty {
             dropArea
         } else {
             listDropArea
@@ -1401,6 +1443,48 @@ private struct ShareHubContent: View {
                 .help("Close the drop area (or drag this header to move the pill)")
             }
             .gesture(dragGesture)
+            if !staged.isEmpty {
+                Text("Shared on your phone")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                ScrollView {
+                    VStack(spacing: 2) {
+                        ForEach(staged, id: \.fileId) { item in
+                            HStack(spacing: 8) {
+                                Toggle("", isOn: Binding(
+                                    get: { stagedChecked.contains(item.fileId) },
+                                    set: { _ in controller.toggleStagedChecked(item.fileId) }))
+                                .labelsHidden()
+                                Text(item.name)
+                                    .font(.system(size: 12))
+                                    .lineLimit(1)
+                                Spacer()
+                                Text(TransferSelection.formatted(item.size))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Button { controller.unstage(item.fileId) } label: {
+                                    Image(systemName: "xmark.circle")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Remove from the phone's Share Hub list too")
+                            }
+                            .padding(.vertical, 3)
+                        }
+                    }
+                }
+                .frame(maxHeight: 144)
+                HStack {
+                    Text("\(stagedChecked.count) selected")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Download") { controller.downloadStagedChecked() }
+                        .controlSize(.small)
+                        .disabled(stagedChecked.isEmpty)
+                }
+            }
             if !pending.isEmpty {
             Text("Shared from your phone — check items to download to this Mac")
                 .font(.caption)
@@ -2350,6 +2434,16 @@ final class DaemonClient: ObservableObject {
     /// Smart-share catalog (recent + documents on the phone) for the Share Hub list.
     func sharehubCatalog(refresh: Bool) async -> [String: Any] {
         let obj: [String: Any] = ["cmd": "sharehub_catalog", "refresh": refresh]
+        guard let data = try? JSONSerialization.data(withJSONObject: obj),
+              let line = String(data: data, encoding: .utf8) else {
+            return ["ok": false, "message": "could not encode the request"]
+        }
+        return await request(line)
+    }
+
+    /// Remove entries from the phone's Share Hub staging list (daemon also tells the phone).
+    func sharehubUnstage(ids: [String]) async -> [String: Any] {
+        let obj: [String: Any] = ["cmd": "sharehub_unstage", "ids": ids]
         guard let data = try? JSONSerialization.data(withJSONObject: obj),
               let line = String(data: data, encoding: .utf8) else {
             return ["ok": false, "message": "could not encode the request"]

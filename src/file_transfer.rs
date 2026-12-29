@@ -276,6 +276,129 @@ pub fn share_catalog_json(daemon: &Daemon, refresh: bool) -> Value {
     json!({ "ok": true, "items": items, "ageSec": age })
 }
 
+/// One file in the phone's Share Hub staging list, as pushed in svc 168 `cmd=2001`
+/// sync frames (removed again by `cmd=2002` delete frames). `path` is the phone's
+/// absolute `/sdcard/...` path, decoded from the base64 `filePath` field.
+#[derive(Clone)]
+struct StagedItem {
+    file_id: String,
+    name: String,
+    path: String,
+    size: u64,
+    kind: u32,
+    created: u64,
+}
+
+/// The phone-side Share Hub staging list as last synced (fileId -> item, insert order
+/// is by creation time at read-out).
+static SHARE_STAGED: LazyLock<Mutex<std::collections::HashMap<String, StagedItem>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+fn b64_decode_loose(s: &str) -> Option<String> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let cleaned: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    STANDARD.decode(cleaned).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+/// Handles svc 168 smart-share staging frames: `cmd=2001` carries `syncFileItems`
+/// (a full snapshot when `size` equals the item count and is > 1, else incremental
+/// adds); `cmd=2002` carries `deleteFileIds` removals (the user cleared/removed
+/// entries in the phone's Share Hub panel).
+pub fn on_share_staged(data: &Value) {
+    let Some(cmd) = data.get("cmd").and_then(Value::as_i64) else { return };
+    let Some(inner) = data.get("data").and_then(Value::as_str) else { return };
+    let Ok(payload) = serde_json::from_str::<Value>(inner) else { return };
+    match cmd {
+        2001 => {
+            let Some(items) = payload.get("syncFileItems").and_then(Value::as_array) else { return };
+            let mut fresh: Vec<StagedItem> = Vec::new();
+            for item in items {
+                let Some(file_id) = item.get("fileId").and_then(Value::as_str) else { continue };
+                let path = item
+                    .get("filePath")
+                    .and_then(Value::as_str)
+                    .and_then(b64_decode_loose)
+                    .unwrap_or_default();
+                let name = item
+                    .get("fileName")
+                    .and_then(Value::as_str)
+                    .and_then(b64_decode_loose)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| path.rsplit('/').next().unwrap_or("Shared file").to_owned());
+                fresh.push(StagedItem {
+                    file_id: file_id.to_owned(),
+                    name,
+                    path,
+                    size: item.get("fileSize").and_then(Value::as_u64).unwrap_or(0),
+                    kind: item.get("fileType").and_then(Value::as_u64).unwrap_or(0) as u32,
+                    created: item.get("createTime").and_then(Value::as_u64).unwrap_or(0),
+                });
+            }
+            if fresh.is_empty() {
+                return;
+            }
+            let snapshot = payload.get("size").and_then(Value::as_u64).unwrap_or(0) > 1
+                && payload.get("size").and_then(Value::as_u64).unwrap_or(0) == fresh.len() as u64;
+            let mut staged = SHARE_STAGED.lock().unwrap();
+            if snapshot {
+                staged.clear();
+            }
+            let added = fresh.len();
+            for item in fresh {
+                staged.insert(item.file_id.clone(), item);
+            }
+            info!(count = staged.len(), added, snapshot, "files: phone Share Hub list synced");
+        }
+        2002 => {
+            let Some(ids) = payload.get("deleteFileIds").and_then(Value::as_array) else { return };
+            let mut staged = SHARE_STAGED.lock().unwrap();
+            let mut removed = 0;
+            for id in ids {
+                if let Some(file_id) = id.as_str() {
+                    if staged.remove(file_id).is_some() {
+                        removed += 1;
+                    }
+                }
+            }
+            if removed > 0 {
+                info!(remaining = staged.len(), removed, "files: phone Share Hub entries removed");
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The staged list as JSON (`sharehub_list`'s `staged` field), oldest first.
+pub fn staged_list_json() -> Value {
+    let mut items: Vec<StagedItem> = SHARE_STAGED.lock().unwrap().values().cloned().collect();
+    items.sort_by_key(|e| e.created);
+    json!({
+        "staged": items.iter().map(|e| json!({
+            "fileId": e.file_id, "name": e.name, "path": e.path,
+            "size": e.size, "kind": e.kind, "created": e.created,
+        })).collect::<Vec<_>>()
+    })
+}
+
+/// `sharehub_unstage`: remove entries from the staged list locally and tell the phone
+/// with a `cmd=2002` frame (mirrors deleting the entry in the phone's Share Hub panel).
+pub fn staged_unstage(daemon: &Daemon, ids: &[String]) -> usize {
+    let mut staged = SHARE_STAGED.lock().unwrap();
+    let mut removed: Vec<String> = Vec::new();
+    for id in ids {
+        if staged.remove(id).is_some() {
+            removed.push(id.clone());
+        }
+    }
+    drop(staged);
+    if !removed.is_empty() && daemon.is_connected() {
+        let payload = json!({ "deleteFileIds": removed, "size": removed.len() });
+        let frame = json!({ "ver": "1.0", "cmd": 2002, "data": payload.to_string() });
+        let _ = daemon.to_phone.send((168, frame));
+    }
+    removed.len()
+}
+
 /// A send-files offer parked for the user to review/download from the Share Hub list.
 #[derive(Clone)]
 struct PendingOffer {

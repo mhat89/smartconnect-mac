@@ -21,6 +21,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The READM
   this Mac's receive folder, × removes an entry. The fex client now presents the advert
   token on the WebSocket upgrade and in the versionNegotiation ack (the phone answers
   `token error` without it).
+- The pill list now also mirrors the phone's own Share Hub staging list (svc 168
+  `cmd=2001` sync frames / `cmd=2002` removals, base64 fileId/fileName/filePath):
+  it appears automatically on connect, checked items download from the mounted phone
+  storage, and × unstages the entry on the phone too (cmd 2002). Smart-share category
+  queries (cmds 104–110, replies on service 100) feed the recent-files section.
 - macOS Share Hub pill: a small floating handle stuck flush to a screen edge (top-center by
   default). Click it to open a drop area and drag files onto it to send them to the phone over
   the existing fex sender; dragging over the pill opens the area too. The pill tracks the

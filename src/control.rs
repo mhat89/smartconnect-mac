@@ -259,8 +259,27 @@ fn json_command(daemon: std::sync::Arc<Daemon>, v: &serde_json::Value) -> String
         }
         // {"cmd":"serve_stop"}: stop exporting the folder to the phone.
         "serve_stop" => daemon.files_serve.stop().to_string(),
-        // Share Hub pending list (phone→Mac offers awaiting the user's download choice).
-        "sharehub_list" => crate::file_transfer::pending_list_json().to_string(),
+        // Share Hub pending list (phone→Mac offers awaiting the user's download choice)
+        // plus the phone's staged Share Hub list (svc 168 cmd 2001/2002 sync).
+        "sharehub_list" => {
+            let mut out = crate::file_transfer::pending_list_json();
+            if let serde_json::Value::Object(ref mut map) = out {
+                if let serde_json::Value::Object(staged) = crate::file_transfer::staged_list_json() {
+                    map.extend(staged);
+                }
+            }
+            out.to_string()
+        }
+        // {"cmd":"sharehub_unstage","ids":[...]}: remove staged entries (and tell the phone).
+        "sharehub_unstage" => {
+            let ids: Vec<String> = v
+                .get("ids")
+                .and_then(serde_json::Value::as_array)
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
+                .unwrap_or_default();
+            let removed = crate::file_transfer::staged_unstage(&daemon, &ids);
+            json!({ "ok": true, "removed": removed }).to_string()
+        }
         // Smart-share catalog (recent + documents on the phone) for the Share Hub list;
         // refresh:true re-queries the phone (throttled in the daemon), reply lands async.
         "sharehub_catalog" => {

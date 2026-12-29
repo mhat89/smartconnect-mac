@@ -661,6 +661,8 @@ where
                             }
                             if msg.service_id == crate::gallery::SERVICE_FILE_STATION {
                                 crate::gallery::on_frame(daemon, d);
+                                // Share Hub staging sync (cmd 2001/2002) rides svc 168 too.
+                                crate::file_transfer::on_share_staged(d);
                             }
                             if msg.service_id == crate::file_transfer::SERVICE_FILE_EX {
                                 crate::file_transfer::on_service2(
