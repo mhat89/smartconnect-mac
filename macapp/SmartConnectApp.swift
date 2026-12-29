@@ -1164,8 +1164,15 @@ private struct ShareHubManageView: View {
         Task {
             let reply = await daemon.request("files_status")
             let vols = reply["volumes"] as? [String] ?? []
-            phoneVolume = vols.first
-            guard let vol = vols.first else {
+            // The phone's Share Hub staging area is its Download folder (the staged
+            // files live there; the queue itself is app-local state on the phone).
+            let root = vols.first
+            let vol = root.flatMap { r in
+                let download = (r as NSString).appendingPathComponent("Download")
+                return FileManager.default.fileExists(atPath: download) ? download : r
+            }
+            phoneVolume = vol
+            guard let vol else {
                 phoneItems = []
                 return
             }
