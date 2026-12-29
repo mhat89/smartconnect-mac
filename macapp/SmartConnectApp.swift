@@ -580,13 +580,12 @@ final class ShareHubController: NSObject {
             let base = Mode.handle.size
             return Self.dockEdge == .top ? base : NSSize(width: base.height, height: base.width)
         case .expanded:
-            if pending.isEmpty && staged.isEmpty && catalogVisibleCount == 0 {
+            if pending.isEmpty && staged.isEmpty {
                 return Mode.expanded.size
             }
             var height = 150
             if !pending.isEmpty { height += min(pending.count, 5) * 36 + 40 }
             if !staged.isEmpty { height += min(staged.count, 4) * 36 + 64 }
-            if catalogVisibleCount > 0 { height += min(catalogVisibleCount, 4) * 36 + 64 }
             return NSSize(width: Mode.expanded.size.width, height: CGFloat(min(640, max(240, height))))
         case .sending:
             return Mode.sending.size
@@ -731,13 +730,6 @@ final class ShareHubController: NSObject {
             guard let id = row["id"] as? String else { return nil }
             return (id: id, name: row["name"] as? String ?? "Shared file", ageSec: row["ageSec"] as? Int ?? 0)
         }
-        let catReply = await DaemonClient.shared.sharehubCatalog(refresh: true)
-        let newCatalog: [(path: String, name: String, size: UInt64)] =
-            (catReply["items"] as? [[String: Any]] ?? []).compactMap { row in
-                guard let path = row["path"] as? String else { return nil }
-                let size = (row["size"] as? NSNumber)?.uint64Value ?? 0
-                return (path: path, name: row["name"] as? String ?? (path as NSString).lastPathComponent, size: size)
-            }
         let newStaged: [(fileId: String, name: String, path: String, size: UInt64)] =
             (reply["staged"] as? [[String: Any]] ?? []).compactMap { row in
                 guard let fileId = row["fileId"] as? String, let path = row["path"] as? String else { return nil }
@@ -745,21 +737,17 @@ final class ShareHubController: NSObject {
                 let name = row["name"] as? String ?? (path as NSString).lastPathComponent
                 return (fileId: fileId, name: name, path: path, size: size)
             }
-        let signature = (newPending.map { "\($0.id)\($0.name)" } + newStaged.map { "\($0.fileId)\($0.size)" } + newCatalog.map { "\($0.path)\($0.size)" })
+        let signature = (newPending.map { "\($0.id)\($0.name)" } + newStaged.map { "\($0.fileId)\($0.size)" })
             .joined(separator: "|")
-        let oldSignature = (pending.map { "\($0.id)\($0.name)" } + staged.map { "\($0.fileId)\($0.size)" } + catalog.map { "\($0.path)\($0.size)" })
+        let oldSignature = (pending.map { "\($0.id)\($0.name)" } + staged.map { "\($0.fileId)\($0.size)" })
             .joined(separator: "|")
         let ids = Set(newPending.map(\.id))
         let prunedChecked = checked.intersection(ids)
-        let catPaths = Set(newCatalog.map(\.path))
-        let prunedCatalogChecked = catalogChecked.intersection(catPaths)
         let stagedIds = Set(newStaged.map(\.fileId))
         let prunedStagedChecked = stagedChecked.intersection(stagedIds)
-        guard signature != oldSignature || prunedChecked != checked || prunedCatalogChecked != catalogChecked || prunedStagedChecked != stagedChecked else { return }
+        guard signature != oldSignature || prunedChecked != checked || prunedStagedChecked != stagedChecked else { return }
         pending = newPending
         checked = prunedChecked
-        catalog = newCatalog
-        catalogChecked = prunedCatalogChecked
         staged = newStaged
         stagedChecked = prunedStagedChecked
         if mode == .expanded, let panel {
@@ -1417,7 +1405,7 @@ private struct ShareHubContent: View {
 
     @ViewBuilder
     private var expandedBody: some View {
-        if pending.isEmpty && staged.isEmpty && catalog.isEmpty {
+        if pending.isEmpty && staged.isEmpty {
             dropArea
         } else {
             listDropArea
@@ -1526,49 +1514,6 @@ private struct ShareHubContent: View {
                     .controlSize(.small)
                     .disabled(checked.isEmpty)
             }
-            }
-            if !catalog.isEmpty {
-                Divider()
-                Text("Recent on your phone")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                ScrollView {
-                    VStack(spacing: 2) {
-                        ForEach(catalog.prefix(40), id: \.path) { item in
-                            HStack(spacing: 8) {
-                                Toggle("", isOn: Binding(
-                                    get: { catalogChecked.contains(item.path) },
-                                    set: { _ in controller.toggleCatalogChecked(item.path) }))
-                                .labelsHidden()
-                                Text(item.name)
-                                    .font(.system(size: 12))
-                                    .lineLimit(1)
-                                Spacer()
-                                Text(TransferSelection.formatted(item.size))
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                Button { controller.hideCatalogItem(item.path) } label: {
-                                    Image(systemName: "xmark.circle")
-                                        .foregroundStyle(.secondary)
-                                }
-                                .buttonStyle(.plain)
-                                .help("Remove from this list (does not delete the file on the phone)")
-                            }
-                            .padding(.vertical, 3)
-                        }
-                    }
-                }
-                .frame(maxHeight: 144)
-                HStack {
-                    Text("\(catalogChecked.count) selected")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Download") { controller.downloadCatalogChecked() }
-                        .controlSize(.small)
-                        .disabled(catalogChecked.isEmpty)
-                }
             }
             ZStack {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
