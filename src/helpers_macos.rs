@@ -64,6 +64,9 @@ impl Helpers {
         // Keep the phone's storage mounted under /Volumes so Finder lists it in the sidebar: the
         // supervisor mounts once a session is verified and takes the volumes away when it drops.
         tokio::spawn(daemon.files.clone().supervise(daemon.clone()));
+        // Keep an enabled PC→phone share (smartconnect-files serve) alive; the app
+        // enables it from Settings via the serve_start control command.
+        tokio::spawn(daemon.files_serve.clone().supervise());
         *self.daemon.lock().unwrap() = Some(daemon);
     }
 
@@ -71,6 +74,7 @@ impl Helpers {
     pub async fn shutdown(&self) {
         if let Some(daemon) = self.daemon.lock().unwrap().take() {
             daemon.files.stop().await;
+            daemon.files_serve.stop();
         }
         let pids = std::mem::take(&mut *self.pids.lock().unwrap());
         for &pid in &pids {

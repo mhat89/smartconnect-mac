@@ -1,6 +1,6 @@
 //! `smartconnect-files` CLI: mount phone storage, list phone files, serve local folder to phone.
 
-use smartconnect_files::{cert, handshake, mount, nfs, platform};
+use smartconnect_files::{cert, handshake, mount, nfs, platform, responder, server};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -123,6 +123,14 @@ enum Commands {
         /// Bind IP address (default: auto-detect LAN IP)
         #[arg(long)]
         ip: Option<String>,
+
+        /// Also show hidden (dot) entries to the phone
+        #[arg(long)]
+        include_hidden: bool,
+
+        /// Refuse deletes from the phone (fully read-only share)
+        #[arg(long)]
+        read_only: bool,
     },
 
     /// Print our TLS certificate fingerprint
@@ -326,18 +334,27 @@ async fn main() -> Result<()> {
             sharedir,
             label,
             port,
-            ip: _,
+            ip,
+            include_hidden,
+            read_only,
         } => {
             let sharedir = expand_tilde(&sharedir);
-            if !sharedir.exists() {
-                anyhow::bail!("share directory does not exist: {}", sharedir.display());
-            }
-
-            println!("Serving {} to phone on port {}", sharedir.display(), port);
-            println!("Share label: {}", label);
-
-            // TODO: Implement serve (NFS server)
-            anyhow::bail!("serve not yet implemented on macOS");
+            std::fs::create_dir_all(&sharedir)
+                .with_context(|| format!("creating the shared dir {}", sharedir.display()))?;
+            let label = if label.starts_with('/') {
+                label
+            } else {
+                format!("/{}", label.trim_start_matches('/'))
+            };
+            serve_files(identity, state_dir.clone(), ServeOptions {
+                share: sharedir,
+                label,
+                port,
+                ip_override: ip,
+                include_hidden,
+                allow_delete: !read_only,
+            })
+            .await?;
         }
 
         Commands::Fingerprint => {
@@ -346,6 +363,51 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// What `serve` shares and how (from its command-line flags).
+struct ServeOptions {
+    share: PathBuf,
+    label: String,
+    port: u16,
+    ip_override: Option<String>,
+    include_hidden: bool,
+    allow_delete: bool,
+}
+
+/// Runs the PC→phone NFS-over-TLS server plus the handshake responder until Ctrl-C/SIGTERM
+/// (or a fatal error from either half). Mirrors upstream smartconnect-linux's `serve`.
+async fn serve_files(id: NfsIdentity, state_dir: PathBuf, opts: ServeOptions) -> Result<()> {
+    let ServeOptions { share, label, port, ip_override, include_hidden, allow_delete } = opts;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let pinned = server::new_pinned();
+    let (listener, actual_port) = server::bind(port).await?;
+    let ip = responder::resolve_ip(ip_override).await?;
+    let srv = server::NfsServer::new(&id, share, label.clone(), pinned.clone(), include_hidden, allow_delete)
+        .context("building the NFS-over-TLS server")?;
+    let params = responder::ReplyParams { our_fp: id.fingerprint.clone(), ip, port: actual_port, label };
+
+    let mut serve_task = tokio::spawn(srv.serve(listener));
+    let mut responder_task = tokio::spawn(async move { responder::run(params, pinned, &state_dir).await });
+    responder::announce_tile(true).await;
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("installing the SIGTERM handler")?;
+
+    let result = tokio::select! {
+        _ = signal::ctrl_c() => {
+            tracing::info!("received Ctrl-C, shutting down the file share");
+            Ok(())
+        }
+        _ = term.recv() => {
+            tracing::info!("received SIGTERM, shutting down the file share");
+            Ok(())
+        }
+        r = &mut serve_task => r.context("the NFS server task panicked")?,
+        r = &mut responder_task => r.context("the handshake responder task panicked")?,
+    };
+    responder::announce_tile(false).await;
+    result
 }
 
 /// Where the daemon looks to see which volumes a `mount` run created (`$TMPDIR/smartconnect`).

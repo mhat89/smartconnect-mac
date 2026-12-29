@@ -10,6 +10,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The READM
 
 ### Added
 
+- PC→phone folder sharing (`serve`) is now implemented on macOS: the daemon supervises
+  `smartconnect-files serve` (NFSv3 over fingerprint-pinned mutual TLS, Lenovo category/
+  thumbnail/delete procedures, Trash on delete) and answers the phone's File Station
+  handshake, so the phone can browse/download a chosen Mac folder from Smart Connect's
+  Files tab. Enable it in **Settings → Share Hub** with a folder picker; the export
+  honours a `.smartconnect-share` checklist manifest written by the Share Hub manager.
+- Phone→Mac Share Hub list: files the phone offers for download are parked in a pending
+  list shown in the Share Hub pill's expanded area — check items to download them to
+  this Mac's receive folder, × removes an entry. The fex client now presents the advert
+  token on the WebSocket upgrade and in the versionNegotiation ack (the phone answers
+  `token error` without it).
 - macOS Share Hub pill: a small floating handle stuck flush to a screen edge (top-center by
   default). Click it to open a drop area and drag files onto it to send them to the phone over
   the existing fex sender; dragging over the pill opens the area too. The pill tracks the

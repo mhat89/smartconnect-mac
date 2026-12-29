@@ -207,7 +207,7 @@ fn verify_fingerprint(cert: &CertificateDer<'_>, expected_fp: &str) -> Result<Se
 
 /// Verify a TLS handshake signature using the cert's public key directly (bypassing webpki).
 /// This is needed because the phone's cert is X.509 v1 which webpki rejects.
-fn verify_signature(
+pub(crate) fn verify_signature(
     message: &[u8],
     cert: &CertificateDer<'_>,
     dss: &DigitallySignedStruct,

@@ -45,8 +45,8 @@ pub const DEFAULT_MAX_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_FILES: usize = 2048;
 
 /// Where an offer's server is: the phone's address plus the advertised `port`, `fingerprint` and
-/// `token` (the token is sent along on `/download` as the PC does; the phone does not check it
-/// there).
+/// `token` (sent on the `/websocket` upgrade and on `/download`; the app-icon path does not
+/// check it, the send-files path rejects the handshake with `token error` without it).
 #[derive(Debug, Clone)]
 pub struct Offer {
     pub host: IpAddr,
@@ -99,7 +99,17 @@ async fn pull_mode(offer: &Offer, max_bytes: usize, allow_direct: bool) -> Resul
     let host = addr.to_string();
 
     let stream = tls::connect(addr, config.clone()).await?;
-    let (mut ws, _) = tokio_tungstenite::client_async(format!("wss://{host}/websocket"), stream)
+    // Send-files/clipboard offers carry a token the phone's server checks during the
+    // WebSocket handshake: without it the server answers our versionNegotiation ack
+    // with action Status{type:2, reason:"token error"} and resets the connection
+    // (observed on device; the app-icon path doesn't check it). Present it as a
+    // query parameter, mirroring /download's &token= form.
+    let ws_url = if offer.token.is_empty() {
+        format!("wss://{host}/websocket")
+    } else {
+        format!("wss://{host}/websocket?token={}", http::encode_query_value(&offer.token))
+    };
+    let (mut ws, _) = tokio_tungstenite::client_async(ws_url, stream)
         .await
         .context("WebSocket upgrade on /websocket")?;
 
@@ -120,6 +130,13 @@ async fn pull_mode(offer: &Offer, max_bytes: usize, allow_direct: bool) -> Resul
                 }
             };
             debug!(kind = ?f.kind, name = ?f.name, id = %f.id, "fex: <-");
+            if f.name == Name::Status {
+                // The phone reports some failures as a status action followed by an
+                // immediate close; its reason text is the only explanation we get.
+                if let Ok(status) = f.json::<Status>() {
+                    debug!(task = %status.task_id, type = status.kind, reason = %status.reason, "fex: <- status payload");
+                }
+            }
             if f.kind != Kind::Action {
                 continue;
             }
@@ -130,7 +147,15 @@ async fn pull_mode(offer: &Offer, max_bytes: usize, allow_direct: bool) -> Resul
                             warn!(offered = v.version, "fex: server offers another protocol version; answering with ours");
                         }
                     }
-                    let body = serde_json::to_string(&VersionNegotiation { version: frame::VERSION })?;
+                    // The send-files/clipboard server checks the token before it will
+                    // send its sendRequest (it answers a bare ack with Status{type:2,
+                    // reason:"token error"} and closes). Present it in the ack payload
+                    // as well as the upgrade query (which alone was not enough).
+                    let body = if offer.token.is_empty() {
+                        serde_json::to_string(&VersionNegotiation { version: frame::VERSION })?
+                    } else {
+                        serde_json::json!({ "version": frame::VERSION, "token": offer.token }).to_string()
+                    };
                     ws.send(Message::text(Frame::ack(&f.id, Name::VersionNegotiation, Some(body)).to_string())).await?;
                 }
                 Name::SendRequest => {

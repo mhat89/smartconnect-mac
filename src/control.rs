@@ -95,7 +95,7 @@ async fn handle(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                 wr.write_all(format!("{reply}\n").as_bytes()).await?;
                 continue;
             }
-            let reply = json_command(&daemon, &v);
+            let reply = json_command(daemon.clone(), &v);
             wr.write_all(format!("{reply}\n").as_bytes()).await?;
             continue;
         }
@@ -152,7 +152,7 @@ fn watched(services: &[i64], svc: i64) -> bool {
     services.contains(&svc) || (services.is_empty() && svc >= 0)
 }
 
-fn json_command(daemon: &Daemon, v: &serde_json::Value) -> String {
+fn json_command(daemon: std::sync::Arc<Daemon>, v: &serde_json::Value) -> String {
     let s = |k: &str| v.get(k).and_then(serde_json::Value::as_str).unwrap_or_default();
     let wants_sync = |v: &serde_json::Value| v.get("sync").and_then(serde_json::Value::as_bool).unwrap_or(true);
     match s("cmd") {
@@ -244,6 +244,43 @@ fn json_command(daemon: &Daemon, v: &serde_json::Value) -> String {
             let _ = daemon.to_phone.send((svc, data.clone()));
             json!({ "ok": true, "message": "sent" }).to_string()
         }
+        // {"cmd":"serve_start","dir":"/absolute/folder","label":"/Name","readOnly":false}:
+        // export a Mac folder to the phone (smartconnect-files serve; see files_serve.rs).
+        "serve_start" => {
+            let dir = s("dir");
+            if dir.is_empty() {
+                return json!({ "ok": false, "message": "serve_start needs dir" }).to_string();
+            }
+            let read_only = v.get("readOnly").and_then(serde_json::Value::as_bool).unwrap_or(false);
+            daemon
+                .files_serve
+                .start(std::path::Path::new(&dir), s("label"), read_only)
+                .to_string()
+        }
+        // {"cmd":"serve_stop"}: stop exporting the folder to the phone.
+        "serve_stop" => daemon.files_serve.stop().to_string(),
+        // Share Hub pending list (phone→Mac offers awaiting the user's download choice).
+        "sharehub_list" => crate::file_transfer::pending_list_json().to_string(),
+        "sharehub_download" => {
+            let ids: Vec<String> = v
+                .get("ids")
+                .and_then(serde_json::Value::as_array)
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
+                .unwrap_or_default();
+            let (accepted, missing) = crate::file_transfer::pending_download(daemon.clone(), &ids);
+            json!({ "ok": accepted > 0 || missing == 0, "accepted": accepted, "missing": missing }).to_string()
+        }
+        "sharehub_dismiss" => {
+            let ids: Vec<String> = v
+                .get("ids")
+                .and_then(serde_json::Value::as_array)
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
+                .unwrap_or_default();
+            let removed = crate::file_transfer::pending_dismiss(&ids);
+            json!({ "ok": true, "removed": removed }).to_string()
+        }
+        // {"cmd":"serve_status"}: is a folder currently being served to the phone?
+        "serve_status" => daemon.files_serve.status().to_string(),
         // SMS (svc 204, see sms.rs). Requests are fire-and-forget; data lands in `sms_state`.
         "sms_state" => crate::sms::store().lock().unwrap().snapshot().to_string(),
         "sms_send" | "sms_mark_read" if !daemon.is_connected() => {
@@ -253,7 +290,7 @@ fn json_command(daemon: &Daemon, v: &serde_json::Value) -> String {
         // also starts a phone sync when connected (the local backup answers immediately).
         "sms_threads" => {
             if wants_sync(&v) && daemon.is_connected() {
-                crate::sms::request_sync(daemon);
+                crate::sms::request_sync(&daemon);
             }
             let st = crate::sms::store().lock().unwrap();
             json!({ "ok": true, "enabled": st.enabled(), "threads": st.threads() }).to_string()

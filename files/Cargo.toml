@@ -21,6 +21,11 @@ hex = "0.4.3"
 libc = "0.2"
 nfs3_client = { version = "0.9.1", features = ["tokio"] }
 nfs3_types = "0.5.3"
+# PC->phone serve: NFSv3 server core. __test_reexports exposes process_socket/RPCContext,
+# which production routing (crate::router) drives through an in-memory pipe.
+nfs3_server = { version = "0.11", default-features = false, features = ["__test_reexports", "fs_util"] }
+# Thumbnail decoding for the phone's Files tab (crate::localfs).
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem"] }
 ring = "0.17.14"
 rustls = { version = "0.23", features = ["ring", "std", "custom-provider"] }

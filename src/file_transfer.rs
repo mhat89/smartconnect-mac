@@ -147,7 +147,30 @@ pub fn on_service2(daemon: Arc<Daemon>, host: IpAddr, data: &Value, clip: &mut c
             debug!("files: ignoring a repeated fex offer");
             return;
         }
-        seen.insert(key, now);
+        seen.insert(key.clone(), now);
+    }
+    debug!(
+        token_len = advert.token.len(),
+        request_id = %advert.request_id_string(),
+        keys = ?data.as_object().map(|m| m.keys().cloned().collect::<Vec<_>>()),
+        "files: fex advert fields"
+    );
+    if !is_clipboard {
+        // Share Hub flow (Windows parity): park the offer in the pending list instead
+        // of pulling immediately. The user reviews the list in the Mac Share Hub panel
+        // and downloads the checked items; entries can also be dismissed unpulled.
+        let name = pending_name(&advert);
+        {
+            let mut pending = PENDING_OFFERS.lock().unwrap();
+            // A re-offer of the same named file (new port/token on retry) replaces the
+            // stale entry instead of duplicating it in the list.
+            if name != "Shared file" {
+                pending.retain(|_, e| pending_name(&e.advert) != name);
+            }
+            pending.insert(key.clone(), PendingOffer { host, advert: advert.clone(), received_at: Instant::now() });
+        }
+        info!(port = advert.port, name = %name, "files: shared offer parked in the Share Hub list");
+        return;
     }
     info!(clipboard = is_clipboard, port = advert.port, "files: fex offer received; pulling in the background");
     tokio::spawn(async move {
@@ -157,6 +180,107 @@ pub fn on_service2(daemon: Arc<Daemon>, host: IpAddr, data: &Value, clip: &mut c
             let _ = daemon.from_phone.send((SERVICE_LOCAL_EVENTS, event));
         }
     });
+}
+
+/// A send-files offer parked for the user to review/download from the Share Hub list.
+#[derive(Clone)]
+struct PendingOffer {
+    host: IpAddr,
+    advert: FileExSendData,
+    received_at: Instant,
+}
+
+/// Parked Share Hub offers by dedupe key. Entries expire after 10 minutes (the phone's
+/// per-transfer server does not outlive that either).
+static PENDING_OFFERS: LazyLock<Mutex<std::collections::HashMap<String, PendingOffer>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// Display name for a pending offer: the advert's file path basename, else its text,
+/// else a generic label.
+fn pending_name(advert: &FileExSendData) -> String {
+    let from_path = advert.file_path.rsplit('/').next().unwrap_or_default();
+    if !from_path.is_empty() {
+        return from_path.to_owned();
+    }
+    if !advert.text.trim().is_empty() {
+        return advert.text.trim().to_owned();
+    }
+    "Shared file".to_owned()
+}
+
+/// Prune expired pending offers and return the live ones sorted oldest first.
+fn pending_pruned() -> Vec<(String, PendingOffer)> {
+    let mut pending = PENDING_OFFERS.lock().unwrap();
+    pending.retain(|_, e| e.received_at.elapsed() < Duration::from_secs(600));
+    let mut list: Vec<(String, PendingOffer)> = pending
+        .iter()
+        .map(|(id, e)| (id.clone(), e.clone()))
+        .collect();
+    list.sort_by_key(|(_, e)| e.received_at);
+    list
+}
+
+/// `sharehub_list` reply: the pending offers the Mac Share Hub panel shows.
+pub fn pending_list_json() -> Value {
+    let now = Instant::now();
+    let rows: Vec<Value> = pending_pruned()
+        .into_iter()
+        .map(|(id, e)| {
+            let mut row = json!({ "id": id, "name": pending_name(&e.advert) });
+            row["ageSec"] = json!(now.duration_since(e.received_at).as_secs());
+            row
+        })
+        .collect();
+    json!({ "ok": true, "pending": rows })
+}
+
+/// `sharehub_dismiss`: drop entries from the Share Hub list without downloading.
+pub fn pending_dismiss(ids: &[String]) -> usize {
+    let mut pending = PENDING_OFFERS.lock().unwrap();
+    let mut removed = 0;
+    for id in ids {
+        if pending.remove(id).is_some() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// `sharehub_download`: pull the checked offers in the background (one spawn per
+/// entry; success removes the entry, failure puts it back and emits the usual
+/// `file_receive_failed` local event through `receive`'s caller pattern below).
+pub fn pending_download(daemon: std::sync::Arc<Daemon>, ids: &[String]) -> (usize, usize) {
+    let mut taken: Vec<(String, PendingOffer)> = Vec::new();
+    {
+        let mut pending = PENDING_OFFERS.lock().unwrap();
+        for id in ids {
+            if let Some(e) = pending.remove(id) {
+                taken.push((id.clone(), e));
+            }
+        }
+    }
+    let missing = ids.len().saturating_sub(taken.len());
+    let accepted = taken.len();
+    for (id, entry) in taken {
+        let daemon = daemon.clone();
+        tokio::spawn(async move {
+            let PendingOffer { host, advert, .. } = entry;
+            match receive(&daemon, host, &advert, false, None).await {
+                Ok(()) => {}
+                Err(e) => {
+                    warn!("files: Share Hub download failed: {e:#}");
+                    let event = json!({ "event": "file_receive_failed", "message": format!("{e:#}") });
+                    let _ = daemon.from_phone.send((SERVICE_LOCAL_EVENTS, event));
+                    // Back on the list so the user can retry or dismiss it.
+                    PENDING_OFFERS
+                        .lock()
+                        .unwrap()
+                        .insert(id, PendingOffer { host, advert, received_at: Instant::now() });
+                }
+            }
+        });
+    }
+    (accepted, missing)
 }
 
 async fn receive(

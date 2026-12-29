@@ -19,6 +19,7 @@ pub mod control;
 pub mod discovery;
 pub mod file_transfer;
 pub mod files_mount;
+pub mod files_serve;
 pub mod gallery;
 #[cfg(target_os = "linux")]
 #[path = "helpers_linux.rs"]

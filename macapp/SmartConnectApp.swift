@@ -572,13 +572,78 @@ final class ShareHubController: NSObject {
     private var mouseUpMonitor: Any?
 
     /// Panel size for the current mode and dock edge: the collapsed pill is
-    /// vertical (34×176) on the left/right edges, horizontal elsewhere.
+    /// vertical (34×176) on the left/right edges, horizontal elsewhere. The
+    /// expanded panel grows with the pending-offer list (capped, scrollable).
     var currentSize: NSSize {
-        let base = mode.size
-        if mode == .handle && Self.dockEdge != .top {
-            return NSSize(width: base.height, height: base.width)
+        switch mode {
+        case .handle:
+            let base = Mode.handle.size
+            return Self.dockEdge == .top ? base : NSSize(width: base.height, height: base.width)
+        case .expanded:
+            let rows = min(max(pending.count, 0), 5)
+            let height = pending.isEmpty ? Mode.expanded.size.height : CGFloat(min(430, max(220, 124 + rows * 36)))
+            return NSSize(width: Mode.expanded.size.width, height: height)
+        case .sending:
+            return Mode.sending.size
         }
-        return base
+    }
+
+    /// Files the phone has offered (Share Hub staging), awaiting download choice.
+    private(set) var pending: [(id: String, name: String, ageSec: Int)] = []
+    private(set) var checked: Set<String> = []
+    private var pollTimer: Timer?
+
+    func toggleChecked(_ id: String) {
+        if checked.contains(id) { checked.remove(id) } else { checked.insert(id) }
+        reinstall()
+    }
+
+    func dismissPending(_ id: String) {
+        checked.remove(id)
+        Task {
+            _ = await DaemonClient.shared.sharehubDismiss(ids: [id])
+            await refreshPending()
+        }
+    }
+
+    func downloadChecked() {
+        let ids = Array(checked)
+        guard !ids.isEmpty else { return }
+        setMode(.sending)
+        Task {
+            _ = await DaemonClient.shared.sharehubDownload(ids: ids)
+            await refreshPending()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+            guard let self, self.mode == .sending else { return }
+            self.setMode(.handle)
+        }
+    }
+
+    /// Poll the daemon's pending Share Hub list; reinstalls the content (and
+    /// resizes when expanded) only when the list actually changed.
+    func refreshPending() async {
+        let reply = await DaemonClient.shared.sharehubList()
+        guard let rows = reply["pending"] as? [[String: Any]] else { return }
+        let newPending: [(id: String, name: String, ageSec: Int)] = rows.compactMap { row in
+            guard let id = row["id"] as? String else { return nil }
+            return (id: id, name: row["name"] as? String ?? "Shared file", ageSec: row["ageSec"] as? Int ?? 0)
+        }
+        let signature = newPending.map { "\($0.id)\($0.name)" }.joined(separator: "|")
+        let oldSignature = pending.map { "\($0.id)\($0.name)" }.joined(separator: "|")
+        let ids = Set(newPending.map(\.id))
+        let prunedChecked = checked.intersection(ids)
+        guard signature != oldSignature || prunedChecked != checked else { return }
+        pending = newPending
+        checked = prunedChecked
+        if mode == .expanded, let panel {
+            let newSize = currentSize
+            if newSize != panel.frame.size {
+                panel.setFrame(NSRect(origin: Self.dockOrigin(size: newSize), size: newSize), display: true)
+                clampToScreen(panel)
+            }
+        }
+        reinstall()
     }
 
     static var isEnabled: Bool {
@@ -628,6 +693,10 @@ final class ShareHubController: NSObject {
             self, selector: #selector(screenParametersChanged),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
         applySettings()
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in await self?.refreshPending() }
+        }
+        Task { @MainActor in await refreshPending() }
     }
 
     /// Re-read Settings and show/hide/reposition the pill. Called on app start and
@@ -679,7 +748,7 @@ final class ShareHubController: NSObject {
 
     private func reinstall() {
         guard let panel else { return }
-        let hosting = NSHostingView(rootView: ShareHubContent(controller: self, mode: mode, targeted: dropTargeted, edge: Self.dockEdge, size: currentSize))
+        let hosting = NSHostingView(rootView: ShareHubContent(controller: self, mode: mode, targeted: dropTargeted, edge: Self.dockEdge, pending: pending, checked: checked, size: currentSize))
         // NSHostingView's default sizingOptions resize the window to the
         // content's ideal size (176pt wide for the rotated pill capsule),
         // which left the visual pill floating ~71pt from the docked edge
@@ -726,6 +795,32 @@ final class ShareHubController: NSObject {
         guard targeted != dropTargeted else { return }
         dropTargeted = targeted
         reinstall()
+    }
+
+    private var manageWindow: NSWindow?
+
+    /// Opens (or raises) the Share Hub management window: the files this Mac shares
+    /// to the phone (checklist = included in the share, trash = delete) and the files
+    /// on the phone's mounted storage (checklist = download to this Mac).
+    func showManageWindow() {
+        if let manageWindow {
+            manageWindow.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        let root = ShareHubManageView()
+            .environmentObject(DaemonClient.shared)
+            .frame(minWidth: 520, minHeight: 460)
+        let hosting = NSHostingController(rootView: root)
+        let window = NSWindow(contentViewController: hosting)
+        window.title = "Share Hub"
+        window.styleMask = [.titled, .closable, .resizable]
+        window.isReleasedWhenClosed = false
+        window.setContentSize(NSSize(width: 560, height: 600))
+        window.center()
+        manageWindow = window
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     /// Files dropped onto the pill/area: hand them to the existing fex sender (which
@@ -889,11 +984,242 @@ final class ShareHubController: NSObject {
     }
 }
 
+/// Share Hub management window: what this Mac shares to the phone (top-level items of
+/// the serve folder; checked = included in the share via the `.smartconnect-share`
+/// manifest the serve VFS honours, trash = delete the file) and what is on the phone's
+/// mounted storage (checked = download to this Mac's receive folder, × = remove the
+/// entry from this list only).
+private struct ShareHubManageView: View {
+    fileprivate var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
+    private var daemon: DaemonClient { _daemon.wrappedValue }
+
+    @State private var macItems: [(name: String, isDir: Bool)] = []
+    @State private var included: Set<String> = []
+    @State private var phoneItems: [(name: String, isDir: Bool)] = []
+    @State private var phoneChecked: Set<String> = []
+    @State private var phoneHidden: Set<String> = []
+    @State private var statusLine: String?
+    @State private var phoneVolume: String?
+
+    private var shareDir: String {
+        UserDefaults.standard.string(forKey: "shareServeDir")
+            ?? ("~/Downloads/SmartConnectShare" as NSString).expandingTildeInPath
+    }
+
+    private var manifestPath: String { (shareDir as NSString).appendingPathComponent(".smartconnect-share") }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Shared from this Mac")
+                .font(.headline)
+            Text(shareDir)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            if macItems.isEmpty {
+                Text("No files in the shared folder yet. Anything you put in this folder shows up here.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else {
+                List {
+                    ForEach(macItems, id: \.name) { item in
+                        HStack(spacing: 8) {
+                            Toggle("", isOn: Binding(
+                                get: { included.contains(item.name) },
+                                set: { toggleIncluded(item.name, $0) }))
+                            .labelsHidden()
+                            Image(systemName: item.isDir ? "folder.fill" : "doc.fill")
+                                .foregroundStyle(.secondary)
+                            Text(item.name).lineLimit(1)
+                            Spacer()
+                            Button(role: .destructive) {
+                                trashMacItem(item.name)
+                            } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Move to Trash (the phone will no longer see it)")
+                        }
+                    }
+                }
+                .frame(minHeight: 150)
+            }
+            Text("Checked items are visible to the phone in Smart Connect's Files tab; unchecked items stay on this Mac only. Deleting here moves the file to the Trash.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Divider()
+
+            HStack {
+                Text("On this phone")
+                    .font(.headline)
+                Spacer()
+                Button("Refresh") { reloadPhone() }
+                    .controlSize(.small)
+            }
+            if let phoneVolume {
+                Text(phoneVolume)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            let visiblePhone = phoneItems.filter { !phoneHidden.contains($0.name) }
+            if visiblePhone.isEmpty {
+                Text(phoneVolume == nil
+                     ? "Phone storage is not mounted right now (connect the phone; it mounts in the Finder sidebar)."
+                     : "Nothing listed from the phone storage root.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else {
+                List {
+                    ForEach(visiblePhone, id: \.name) { item in
+                        HStack(spacing: 8) {
+                            Toggle("", isOn: Binding(
+                                get: { phoneChecked.contains(item.name) },
+                                set: { on in
+                                    if on { phoneChecked.insert(item.name) } else { phoneChecked.remove(item.name) }
+                                }))
+                            .labelsHidden()
+                            Image(systemName: item.isDir ? "folder.fill" : "doc.fill")
+                                .foregroundStyle(.secondary)
+                            Text(item.name).lineLimit(1)
+                            Spacer()
+                            Button {
+                                phoneHidden.insert(item.name)
+                                phoneChecked.remove(item.name)
+                            } label: {
+                                Image(systemName: "xmark.circle")
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Remove from this list (does not delete the file on the phone)")
+                        }
+                    }
+                }
+                .frame(minHeight: 120)
+                HStack {
+                    Text("\(phoneChecked.count) selected")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Download checked to this Mac") { downloadChecked() }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(phoneChecked.isEmpty)
+                }
+            }
+            if let statusLine {
+                Text(statusLine)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(16)
+        .onAppear {
+            reloadMac()
+            reloadPhone()
+        }
+    }
+
+    private func reloadMac() {
+        let fm = FileManager.default
+        let names = (try? fm.contentsOfDirectory(atPath: shareDir)) ?? []
+        macItems = names
+            .filter { !$0.hasPrefix(".") }
+            .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+            .map { name in
+                let isDir = (try? fm.attributesOfItem(atPath: (shareDir as NSString).appendingPathComponent(name)))?[.type] as? FileAttributeType == .typeDirectory
+                return (name: name, isDir: isDir)
+            }
+        if let text = try? String(contentsOfFile: manifestPath, encoding: .utf8) {
+            included = Set(text.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty })
+        } else {
+            included = Set(macItems.map(\.name))
+        }
+    }
+
+    private func toggleIncluded(_ name: String, _ on: Bool) {
+        if on { included.insert(name) } else { included.remove(name) }
+        let text = included.sorted().joined(separator: "\n") + "\n"
+        try? text.write(toFile: manifestPath, atomically: true, encoding: .utf8)
+    }
+
+    private func trashMacItem(_ name: String) {
+        let path = (shareDir as NSString).appendingPathComponent(name)
+        let alert = NSAlert()
+        alert.messageText = "Move “\(name)” to the Trash?"
+        alert.informativeText = "The phone will no longer see this item. You can recover it from the Trash."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Move to Trash")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        do {
+            try FileManager.default.trashItem(at: URL(fileURLWithPath: path), resultingItemURL: nil)
+            statusLine = "Moved \(name) to the Trash."
+        } catch {
+            statusLine = "Couldn't trash \(name): \(error.localizedDescription)"
+        }
+        reloadMac()
+    }
+
+    private func reloadPhone() {
+        Task {
+            let reply = await daemon.request("files_status")
+            let vols = reply["volumes"] as? [String] ?? []
+            phoneVolume = vols.first
+            guard let vol = vols.first else {
+                phoneItems = []
+                return
+            }
+            let fm = FileManager.default
+            let names = (try? fm.contentsOfDirectory(atPath: vol)) ?? []
+            phoneItems = names
+                .filter { !$0.hasPrefix(".") }
+                .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+                .map { name in
+                    let isDir = (try? fm.attributesOfItem(atPath: (vol as NSString).appendingPathComponent(name)))?[.type] as? FileAttributeType == .typeDirectory
+                    return (name: name, isDir: isDir)
+                }
+        }
+    }
+
+    private func downloadChecked() {
+        guard let vol = phoneVolume, !phoneChecked.isEmpty else { return }
+        let destDir = daemon.status?.receiveDir ?? ("~/Downloads/Smart Connect" as NSString).expandingTildeInPath
+        let fm = FileManager.default
+        try? fm.createDirectory(atPath: destDir, withIntermediateDirectories: true)
+        var ok = 0
+        var failed = 0
+        for name in phoneChecked.sorted() {
+            let src = (vol as NSString).appendingPathComponent(name)
+            var dst = (destDir as NSString).appendingPathComponent(name)
+            var n = 2
+            while fm.fileExists(atPath: dst) {
+                let stem = (name as NSString).deletingPathExtension
+                let ext = (name as NSString).pathExtension
+                let renamed = ext.isEmpty ? "\(stem) (\(n))" : "\(stem) (\(n)).\(ext)"
+                dst = (destDir as NSString).appendingPathComponent(renamed)
+                n += 1
+            }
+            do {
+                try fm.copyItem(atPath: src, toPath: dst)
+                ok += 1
+            } catch {
+                failed += 1
+            }
+        }
+        statusLine = failed == 0
+            ? "Downloaded \(ok) item(s) to \(destDir)."
+            : "Downloaded \(ok) item(s); \(failed) failed."
+        phoneChecked.removeAll()
+    }
+}
+
 private struct ShareHubContent: View {
     let controller: ShareHubController
     let mode: ShareHubController.Mode
     let targeted: Bool
     let edge: ShareHubEdge
+    let pending: [(id: String, name: String, ageSec: Int)]
+    let checked: Set<String>
     /// The panel size for this mode/edge. Pinning the root to it keeps the
     /// hosting view's ideal size equal to the panel size — otherwise the
     /// rotated pill capsule's 176pt layout width becomes the window's
@@ -906,7 +1232,7 @@ private struct ShareHubContent: View {
             case .handle:
                 pill
             case .expanded:
-                dropArea
+                expandedBody
             case .sending:
                 sendingCard
             }
@@ -950,6 +1276,95 @@ private struct ShareHubContent: View {
             .gesture(dragGesture)
             .onDrop(of: [UTType.fileURL], delegate: ShareHubDropDelegate(controller: controller))
             .help("Click to open the drop area — drag the pill along a screen edge to move it, drop files on it to send them to your phone")
+    }
+
+    @ViewBuilder
+    private var expandedBody: some View {
+        if pending.isEmpty {
+            dropArea
+        } else {
+            listDropArea
+        }
+    }
+
+    /// Expanded state with phone-shared files waiting: checklist to download the
+    /// checked ones to this Mac, × removes an entry from the list. The compact
+    /// drop strip at the bottom keeps the Mac→phone direction one drag away.
+    private var listDropArea: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "square.and.arrow.up")
+                    .font(.system(size: 13, weight: .semibold))
+                Text("Share Hub")
+                    .font(.system(size: 13, weight: .semibold))
+                Spacer()
+                Button { controller.toggleExpanded() } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 11, weight: .bold))
+                }
+                .buttonStyle(.plain)
+                .help("Close the drop area (or drag this header to move the pill)")
+            }
+            .gesture(dragGesture)
+            Text("Shared from your phone — check items to download to this Mac")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            ScrollView {
+                VStack(spacing: 2) {
+                    ForEach(pending, id: \.id) { item in
+                        HStack(spacing: 8) {
+                            Toggle("", isOn: Binding(
+                                get: { checked.contains(item.id) },
+                                set: { _ in controller.toggleChecked(item.id) }))
+                            .labelsHidden()
+                            Text(item.name)
+                                .font(.system(size: 12))
+                                .lineLimit(1)
+                            Spacer()
+                            Text(item.ageSec < 60 ? "\(item.ageSec)s" : "\(item.ageSec / 60)m")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Button { controller.dismissPending(item.id) } label: {
+                                Image(systemName: "xmark.circle")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Remove from this list (does not delete the file on the phone)")
+                        }
+                        .padding(.vertical, 3)
+                    }
+                }
+            }
+            .frame(maxHeight: 180)
+            HStack {
+                Text("\(checked.count) selected")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Download") { controller.downloadChecked() }
+                    .controlSize(.small)
+                    .disabled(checked.isEmpty)
+            }
+            ZStack {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(targeted ? Color.accentColor : Color.secondary.opacity(0.5),
+                                  style: StrokeStyle(lineWidth: targeted ? 2.5 : 1.5, dash: [7, 5]))
+                HStack(spacing: 6) {
+                    Image(systemName: "tray.and.arrow.down")
+                        .foregroundStyle(targeted ? Color.accentColor : Color.secondary)
+                    Text("Drop files to send to your phone")
+                        .font(.system(size: 12, weight: .medium))
+                }
+            }
+            .frame(height: 42)
+            .background(targeted ? Color.accentColor.opacity(0.10) : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .onDrop(of: [UTType.fileURL], delegate: ShareHubDropDelegate(controller: controller))
+        }
+        .padding(12)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.primary.opacity(0.12)))
     }
 
     private var dropArea: some View {
@@ -1756,6 +2171,65 @@ final class DaemonClient: ObservableObject {
             return ["ok": false, "message": "could not encode the request"]
         }
         return await request(line)
+    }
+
+    /// Start exporting a Mac folder to the phone (smartconnect-files serve supervised
+    /// by the daemon; see files_serve.rs in the daemon).
+    func serveStart(dir: String, readOnly: Bool) async -> [String: Any] {
+        let obj: [String: Any] = ["cmd": "serve_start", "dir": dir, "readOnly": readOnly]
+        guard let data = try? JSONSerialization.data(withJSONObject: obj),
+              let line = String(data: data, encoding: .utf8) else {
+            return ["ok": false, "message": "could not encode the request"]
+        }
+        return await request(line)
+    }
+
+    func serveStop() async -> [String: Any] {
+        await request("{\"cmd\":\"serve_stop\"}")
+    }
+
+    func serveStatus() async -> [String: Any] {
+        await request("{\"cmd\":\"serve_status\"}")
+    }
+
+    /// Share Hub pending list (files the phone offered that await the user's
+    /// download choice in the Mac Share Hub panel).
+    func sharehubList() async -> [String: Any] {
+        await request("{\"cmd\":\"sharehub_list\"}")
+    }
+
+    func sharehubDownload(ids: [String]) async -> [String: Any] {
+        let obj: [String: Any] = ["cmd": "sharehub_download", "ids": ids]
+        guard let data = try? JSONSerialization.data(withJSONObject: obj),
+              let line = String(data: data, encoding: .utf8) else {
+            return ["ok": false, "message": "could not encode the request"]
+        }
+        return await request(line)
+    }
+
+    func sharehubDismiss(ids: [String]) async -> [String: Any] {
+        let obj: [String: Any] = ["cmd": "sharehub_dismiss", "ids": ids]
+        guard let data = try? JSONSerialization.data(withJSONObject: obj),
+              let line = String(data: data, encoding: .utf8) else {
+            return ["ok": false, "message": "could not encode the request"]
+        }
+        return await request(line)
+    }
+
+    /// Re-apply the Settings share toggle after launch (the daemon may need a few
+    /// seconds to accept the control connection).
+    func ensureServeFromSettings() {
+        guard UserDefaults.standard.bool(forKey: "shareServeEnabled") else { return }
+        let dir = UserDefaults.standard.string(forKey: "shareServeDir")
+            ?? ("~/Downloads/SmartConnectShare" as NSString).expandingTildeInPath
+        let readOnly = !(UserDefaults.standard.object(forKey: "shareServeAllowDelete") as? Bool ?? true)
+        Task {
+            for _ in 0..<15 {
+                let reply = await DaemonClient.shared.serveStart(dir: dir, readOnly: readOnly)
+                if reply["ok"] as? Bool == true { break }
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+        }
     }
 
     /// Turns Do Not Disturb on or off. The daemon persists it, publishes it in the status and
@@ -3283,6 +3757,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         CallMenuBarController.shared.start()
         // Share Hub pill: the floating drop handle (shown only while enabled in Settings).
         ShareHubController.shared.start()
+        // Re-apply the PC→phone folder share if it was enabled in Settings.
+        DaemonClient.shared.ensureServeFromSettings()
         // A fresh check against GitHub's releases runs shortly after launch; a newer release
         // opens the update prompt (same check the Updates page re-runs by hand).
         UpdateChecker.shared.checkOnLaunch()
@@ -11329,6 +11805,57 @@ struct SettingsView: View {
             }
         }
     }
+    fileprivate var _shareServeEnabled: State<Bool> = State(
+        initialValue: UserDefaults.standard.bool(forKey: "shareServeEnabled"))
+    private var shareServeEnabled: Bool {
+        get { _shareServeEnabled.wrappedValue }
+        nonmutating set {
+            _shareServeEnabled.wrappedValue = newValue
+            UserDefaults.standard.set(newValue, forKey: "shareServeEnabled")
+            Task { await applyShareServe() }
+        }
+    }
+    fileprivate var _shareServeAllowDelete: State<Bool> = State(
+        initialValue: UserDefaults.standard.object(forKey: "shareServeAllowDelete") as? Bool ?? true)
+    private var shareServeAllowDelete: Bool {
+        get { _shareServeAllowDelete.wrappedValue }
+        nonmutating set {
+            _shareServeAllowDelete.wrappedValue = newValue
+            UserDefaults.standard.set(newValue, forKey: "shareServeAllowDelete")
+            if shareServeEnabled {
+                Task { await applyShareServe() }
+            }
+        }
+    }
+    fileprivate var _shareServeDir: State<String> = State(
+        initialValue: UserDefaults.standard.string(forKey: "shareServeDir")
+            ?? ("~/Downloads/SmartConnectShare" as NSString).expandingTildeInPath)
+    private var shareServeDir: String {
+        get { _shareServeDir.wrappedValue }
+        nonmutating set {
+            _shareServeDir.wrappedValue = newValue
+            UserDefaults.standard.set(newValue, forKey: "shareServeDir")
+        }
+    }
+    fileprivate var _shareServeStatus: State<String?> = State(initialValue: nil)
+    private var shareServeStatus: String? {
+        get { _shareServeStatus.wrappedValue }
+        nonmutating set { _shareServeStatus.wrappedValue = newValue }
+    }
+
+    /// Push the Settings share state to the daemon (start/stop the serve helper).
+    private func applyShareServe() async {
+        if shareServeEnabled {
+            try? FileManager.default.createDirectory(atPath: shareServeDir, withIntermediateDirectories: true)
+            let reply = await daemon.serveStart(dir: shareServeDir, readOnly: !shareServeAllowDelete)
+            shareServeStatus = reply["ok"] as? Bool == true
+                ? "Sharing \(shareServeDir) — the phone can browse it in Smart Connect's Files tab."
+                : (reply["message"] as? String ?? "Couldn't start sharing.")
+        } else {
+            _ = await daemon.serveStop()
+            shareServeStatus = "Not sharing."
+        }
+    }
     fileprivate var _appearance: State<String> = State(initialValue: AppAppearance.current)
     private var appearance: String {
         get { _appearance.wrappedValue }
@@ -11616,6 +12143,51 @@ struct SettingsView: View {
                 }
                 .disabled(!shareHubEnabled)
                 Text("The pill always sticks to a screen edge (top, left or right — never mid-screen): click it to open the drop area, drag files onto it to send them to your phone, or drag the pill along an edge to reposition it; it snaps flush to the nearest edge when you let go.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Divider()
+                Toggle("Share a folder with the phone", isOn: Binding(
+                    get: { shareServeEnabled }, set: { shareServeEnabled = $0 }))
+                HStack {
+                    Text(shareServeDir)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer()
+                    Button("Choose…") {
+                        let panel = NSOpenPanel()
+                        panel.title = "Folder to share with the phone"
+                        panel.canChooseDirectories = true
+                        panel.canChooseFiles = false
+                        panel.allowsMultipleSelection = false
+                        panel.directoryURL = URL(fileURLWithPath: shareServeDir)
+                        if panel.runModal() == .OK, let url = panel.url {
+                            shareServeDir = url.path
+                            if shareServeEnabled {
+                                Task { await applyShareServe() }
+                            }
+                        }
+                    }
+                    .controlSize(.small)
+                    .disabled(!shareServeEnabled)
+                }
+                Toggle("Allow the phone to delete files (moves them to Trash)", isOn: Binding(
+                    get: { shareServeAllowDelete }, set: { shareServeAllowDelete = $0 }))
+                .disabled(!shareServeEnabled)
+                HStack {
+                    Button("Manage shared files…") {
+                        ShareHubController.shared.showManageWindow()
+                    }
+                    .controlSize(.small)
+                    if let shareServeStatus {
+                        Text(shareServeStatus)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Text("While sharing, this folder appears on the phone under Smart Connect → Files; checked items in the manager are the ones the phone can download, the rest stay Mac-only.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

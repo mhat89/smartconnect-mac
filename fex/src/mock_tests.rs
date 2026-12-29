@@ -83,7 +83,7 @@ async fn start_mock_with(mode: MockBody, files_json: String, total: usize) -> Mo
                 }
                 let head = String::from_utf8(head).unwrap();
                 let target = head.split_whitespace().nth(1).unwrap().to_owned();
-                if target == "/websocket" {
+                if target == "/websocket" || target.starts_with("/websocket?") {
                     let key = head
                         .lines()
                         .find_map(|l| l.strip_prefix("Sec-WebSocket-Key: ").or_else(|| l.strip_prefix("sec-websocket-key: ")))
@@ -168,7 +168,7 @@ async fn pulls_a_transfer_and_reports_completion() {
     assert_eq!(
         events,
         [
-            r#"ws ack:Server1001:versionNegotiation?{"version":1}"#.to_owned(),
+            r#"ws ack:Server1001:versionNegotiation?{"token":"tok+en/placeholder=","version":1}"#.to_owned(),
             "ws ack:Server1002:sendRequest?{}".to_owned(),
             format!("http /download?taskId={TASK}&token=tok%2Ben%2Fplaceholder%3D"),
             format!(r#"ws action:Client1001:status?{{"taskId":"{TASK}","type":1,"reason":""}}"#),
@@ -241,7 +241,7 @@ async fn falls_back_to_download_file_for_direct_offers() {
     assert_eq!(
         events,
         [
-            r#"ws ack:Server1001:versionNegotiation?{"version":1}"#.to_owned(),
+            r#"ws ack:Server1001:versionNegotiation?{"token":"tok+en/placeholder=","version":1}"#.to_owned(),
             "ws ack:Server1002:sendRequest?{}".to_owned(),
             format!("http /download?taskId={TASK}&token=tok%2Ben%2Fplaceholder%3D"),
             format!("http /downloadFile?taskId={TASK}&token=tok%2Ben%2Fplaceholder%3D&index=0"),

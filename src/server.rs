@@ -73,6 +73,8 @@ pub struct Daemon {
     /// Supervises the `smartconnect-files` process that keeps the phone's storage in the Finder
     /// sidebar (a macFUSE mount under `/Volumes`).
     pub files: std::sync::Arc<crate::files_mount::FilesMount>,
+    /// Supervises `smartconnect-files serve` (this PC's folder exported to the phone).
+    pub files_serve: std::sync::Arc<crate::files_serve::FilesServe>,
     receive_dir: Mutex<PathBuf>,
     receive_dir_config: PathBuf,
     /// Do Not Disturb: phone notifications are stopped at the phone (svc 25 `cmd 6`).
@@ -152,6 +154,7 @@ impl Daemon {
             clipboard: LocalClipboard::new(),
             gallery: crate::gallery::GalleryHub::default(),
             files: std::sync::Arc::new(crate::files_mount::FilesMount::default()),
+            files_serve: std::sync::Arc::new(crate::files_serve::FilesServe::default()),
             receive_dir: Mutex::new(receive_dir),
             receive_dir_config,
             dnd: AtomicBool::new(dnd),
