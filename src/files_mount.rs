@@ -142,6 +142,45 @@ impl FilesMount {
         self.poll_running().0
     }
 
+    /// Async variant of `poll_running` for the supervisor loop: the launchd PID
+    /// lookup runs as a timed tokio subprocess, so a hung `launchctl` can no
+    /// longer wedge the loop (the sync version blocks the async runtime thread
+    /// inside `output()` indefinitely — observed: phantom mounts that never
+    /// got restarted). Returns the mount PID when running.
+    async fn poll_running_async(&self) -> (Option<u32>, bool) {
+        #[cfg(target_os = "macos")]
+        {
+            let pid = launchd_pid_async().await;
+            let was = self.launchd_was_running.swap(pid.is_some(), Ordering::SeqCst);
+            if pid.is_none() {
+                let just_exited = was;
+                if just_exited {
+                    self.live.store(false, Ordering::SeqCst);
+                }
+                return (None, just_exited);
+            }
+            return (pid, false);
+        }
+        #[allow(unreachable_code)]
+        {
+            let mut slot = self.child.lock().unwrap();
+            match slot.as_mut() {
+                Some(child) => {
+                    let pid = child.id();
+                    match child.try_wait() {
+                        Ok(None) => (pid, false),
+                        _ => {
+                            *slot = None;
+                            self.live.store(false, Ordering::SeqCst);
+                            (None, true)
+                        }
+                    }
+                }
+                None => (None, false),
+            }
+        }
+    }
+
     /// The volume paths the running mount recorded for us (`$TMPDIR/smartconnect/files-mounts.json`).
     fn volumes(&self) -> Vec<String> {
         let path = platform::runtime_dir().join("files-mounts.json");
@@ -447,6 +486,8 @@ impl FilesMount {
             return;
         }
         let mut was_connected = false;
+        // (sampled_at, cpu_seconds) for the spin watchdog below.
+        let mut cpu_sample: Option<(Instant, f64)> = None;
         loop {
             let connected = daemon.is_connected();
             if connected && !was_connected {
@@ -465,8 +506,10 @@ impl FilesMount {
             was_connected = connected;
 
             if connected && !self.user_unmounted.load(Ordering::SeqCst) {
-                let (running, just_exited) = self.poll_running();
+                let (mount_pid, just_exited) = self.poll_running_async().await;
+                let running = mount_pid.is_some();
                 if just_exited {
+                    cpu_sample = None;
                     let lived_long = self
                         .started_at
                         .lock()
@@ -486,21 +529,50 @@ impl FilesMount {
                     self.live.store(is_live, Ordering::SeqCst);
                     if is_live {
                         self.not_live_polls.store(0, Ordering::SeqCst);
+                        cpu_sample = None;
                         // Reset backoff once a mount is confirmed readable.
                         if self.fast_failures.load(Ordering::SeqCst) > 0
                             || self.last_error.lock().unwrap().is_some()
                         {
                             self.reset_backoff();
                         }
-                    } else if self.not_live_polls.fetch_add(1, Ordering::SeqCst) + 1 >= 3 {
-                        let stuck = self
+                    } else {
+                        let fails = self.not_live_polls.fetch_add(1, Ordering::SeqCst) + 1;
+                        // Spin watchdog: a phantom mount burns a full core in its
+                        // dead-channel retry loop while every probe fails. Detect
+                        // CPU time advancing at ~real-time over a >=10 s window and
+                        // restart immediately instead of waiting out the grace.
+                        let mut spinning = false;
+                        if let Some(pid) = mount_pid {
+                            if let Some(cpu) = process_cpu_seconds(pid) {
+                                let now = Instant::now();
+                                match cpu_sample {
+                                    Some((t0, c0)) if now.duration_since(t0) >= Duration::from_secs(10) => {
+                                        let wall = now.duration_since(t0).as_secs_f64();
+                                        spinning = wall > 0.0 && (cpu - c0) / wall > 0.75;
+                                        cpu_sample = Some((now, cpu));
+                                    }
+                                    Some(_) => {}
+                                    None => cpu_sample = Some((now, cpu)),
+                                }
+                            }
+                        }
+                        let started_elapsed = self
                             .started_at
                             .lock()
                             .unwrap()
-                            .is_some_and(|t| t.elapsed() > MOUNT_STARTUP_GRACE);
+                            .map(|t| t.elapsed())
+                            .unwrap_or_default();
+                        let stuck = (started_elapsed > MOUNT_STARTUP_GRACE && fails >= 3)
+                            || (spinning && started_elapsed > Duration::from_secs(20));
                         if stuck {
                             self.not_live_polls.store(0, Ordering::SeqCst);
-                            warn!("files: mount is running but its volume is not readable; restarting it");
+                            cpu_sample = None;
+                            if spinning {
+                                warn!("files: mount process is spinning (unreadable volume, burning CPU); restarting it");
+                            } else {
+                                warn!("files: mount is running but its volume is not readable; restarting it");
+                            }
                             self.stop_child(true).await;
                             self.record_failure(Some(
                                 "mount started but its volume was not readable (check macFUSE extension)".to_owned(),
@@ -574,6 +646,63 @@ fn launchd_pid() -> Option<u32> {
         }
     }
     None
+}
+
+/// Async `launchd_pid` with a 2 s bound (kills the subprocess on timeout).
+#[cfg(target_os = "macos")]
+async fn launchd_pid_async() -> Option<u32> {
+    let mut cmd = tokio::process::Command::new("launchctl");
+    cmd.args(["list", LAUNCHD_LABEL])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(2), cmd.output()).await.ok()?.ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if let Some(rest) = line.trim().strip_prefix("\"PID\"") {
+            let digits: String = rest.chars().filter(|c| c.is_ascii_digit()).collect();
+            return digits.parse().ok();
+        }
+    }
+    None
+}
+
+/// Total CPU seconds for `pid` from `ps -o time=` (`[[dd-]hh:]mm:ss.cc`), if running.
+fn process_cpu_seconds(pid: u32) -> Option<f64> {
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-o", "time=", "-p", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_ps_time(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Parses ps(1) TIME output (`mm:ss.cc`, `hh:mm:ss`, or `dd-hh:mm:ss.cc`) into seconds.
+fn parse_ps_time(text: &str) -> Option<f64> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let (days, rest) = match text.split_once('-') {
+        Some((d, r)) => (d.parse::<f64>().ok()?, r),
+        None => (0.0, text),
+    };
+    let mut parts = rest.split(':');
+    let (h, m, s) = match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(a), Some(b), Some(c), None) => (a.parse::<f64>().ok()?, b.parse::<f64>().ok()?, c.parse::<f64>().ok()?),
+        (Some(a), Some(b), None, None) => (0.0, a.parse::<f64>().ok()?, b.parse::<f64>().ok()?),
+        _ => return None,
+    };
+    Some(days * 86400.0 + h * 3600.0 + m * 60.0 + s)
 }
 
 /// Remove the launchd mount job (SIGTERM to the mount process), ignoring errors.
@@ -651,5 +780,15 @@ mod tests {
         assert_eq!(fm.fast_failures.load(Ordering::SeqCst), 0);
         assert!(fm.next_retry_at.lock().unwrap().is_none());
         assert!(fm.last_error.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn ps_time_parses_all_shapes() {
+        assert_eq!(parse_ps_time("0:00.00"), Some(0.0));
+        assert_eq!(parse_ps_time("5:10.49"), Some(310.49));
+        assert_eq!(parse_ps_time("01:41:31"), Some(6091.0));
+        assert_eq!(parse_ps_time("2-03:04:05.25"), Some(2.0 * 86400.0 + 3.0 * 3600.0 + 4.0 * 60.0 + 5.25));
+        assert_eq!(parse_ps_time(""), None);
+        assert_eq!(parse_ps_time("garbage"), None);
     }
 }
