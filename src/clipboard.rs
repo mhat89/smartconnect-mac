@@ -140,14 +140,20 @@ pub struct LocalClipboard {
     last_synced: Mutex<Option<String>>,
     changes: broadcast::Sender<LocalClip>,
     next_id: AtomicI64,
+    /// Recent texts copied on the phone (newest first, deduped), for the Share Hub
+    /// clipboard picker's history list. In-memory only.
+    history: Mutex<Vec<(i64, String)>>,
 }
+
+/// How many recent phone text clips the Share Hub picker retains.
+const HISTORY_MAX: usize = 20;
 
 impl LocalClipboard {
     pub fn new() -> Arc<Self> {
         // The phone keeps the clipId as a Java int; seed from the clock so ids keep rising across
         // daemon restarts without overflowing 31 bits.
         let seed = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64 & 0x3fff_ffff).unwrap_or(1);
-        Arc::new(Self { last_synced: Mutex::new(None), changes: broadcast::channel(16).0, next_id: AtomicI64::new(seed) })
+        Arc::new(Self { last_synced: Mutex::new(None), changes: broadcast::channel(16).0, next_id: AtomicI64::new(seed), history: Mutex::new(Vec::new()) })
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<LocalClip> {
@@ -156,6 +162,13 @@ impl LocalClipboard {
 
     fn set_from_phone(&self, text: &str) {
         *self.last_synced.lock().unwrap() = Some(text.to_owned());
+        if !text.is_empty() {
+            let mut history = self.history.lock().unwrap();
+            history.retain(|(_, t)| t != text);
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            history.insert(0, (id, text.to_owned()));
+            history.truncate(HISTORY_MAX);
+        }
         let text = text.to_owned();
         tokio::spawn(async move {
             match platform_copy(&text).await {
@@ -163,6 +176,26 @@ impl LocalClipboard {
                 Err(e) => warn!("clipboard: writing the local clipboard failed: {e:#}"),
             }
         });
+    }
+
+    /// Recent texts copied on the phone, newest first (the Share Hub clipboard picker).
+    pub fn history(&self) -> Vec<(i64, String)> {
+        self.history.lock().unwrap().clone()
+    }
+
+    /// Put a history entry back on the Mac clipboard (and mark it most-recent).
+    /// Goes through `set_from_phone` so the watcher suppresses the echo to the phone.
+    pub fn apply_history(&self, id: i64) -> bool {
+        let Some((_, text)) = self.history.lock().unwrap().iter().find(|(i, _)| *i == id).cloned() else {
+            return false;
+        };
+        self.set_from_phone(&text);
+        true
+    }
+
+    /// Send text to the phone as a local copy (Share Hub drag-text / picker send).
+    pub fn send_local_text(&self, text: String) {
+        self.local_changed(text);
     }
 
     /// Records a Linux copy and hands it to the sessions, unless it is the text we just synced.

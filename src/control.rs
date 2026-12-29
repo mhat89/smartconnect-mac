@@ -259,6 +259,31 @@ fn json_command(daemon: std::sync::Arc<Daemon>, v: &serde_json::Value) -> String
         }
         // {"cmd":"serve_stop"}: stop exporting the folder to the phone.
         "serve_stop" => daemon.files_serve.stop().to_string(),
+        // Clipboard history (texts copied on the phone) for the Share Hub picker.
+        "clipboard_history" => {
+            let items: Vec<serde_json::Value> = daemon
+                .clipboard
+                .history()
+                .iter()
+                .map(|(id, text)| json!({ "id": id, "text": text }))
+                .collect();
+            json!({ "ok": true, "items": items }).to_string()
+        }
+        // {"cmd":"clipboard_apply","id":N}: put a history entry back on the Mac clipboard.
+        "clipboard_apply" => {
+            let id = v.get("id").and_then(serde_json::Value::as_i64).unwrap_or(0);
+            let ok = daemon.clipboard.apply_history(id);
+            json!({ "ok": ok, "message": if ok { "copied to the Mac clipboard" } else { "no such clipboard entry" } }).to_string()
+        }
+        // {"cmd":"clipboard_send","text":"…"}: send text to the phone's clipboard.
+        "clipboard_send" => {
+            let text = s("text");
+            if text.is_empty() {
+                return json!({ "ok": false, "message": "clipboard_send needs text" }).to_string();
+            }
+            daemon.clipboard.send_local_text(text.to_owned());
+            json!({ "ok": true, "message": "sent to the phone clipboard" }).to_string()
+        }
         // Share Hub pending list (phone→Mac offers awaiting the user's download choice)
         // plus the phone's staged Share Hub list (svc 168 cmd 2001/2002 sync).
         "sharehub_list" => {

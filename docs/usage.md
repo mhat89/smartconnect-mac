@@ -1052,7 +1052,10 @@ phone connects to the advertised port over pinned TLS, fetches the streaming zip
   left or right edge to reposition it — it snaps flush to the nearest edge when released and
   stays there — or pick a preset (top-left/center/right, middle-left/right) in
   **Settings → Share Hub**, where the pill can also be turned off entirely. The menu-bar
-  panel's **Share Hub** row toggles the drop area open/closed. Before calling the
+  panel's **Share Hub** row toggles the drop area open/closed. The expanded panel also has
+  a **Clipboard** tab (Windows-style): texts copied on the phone appear there as a history
+  list — click one to put it on this Mac's clipboard, ready to paste. Dragging text itself
+  onto the panel sends it to the phone's clipboard instead. Before calling the
   daemon the app checks the selection and, if it is over the 256 MB (2,048-file) limit, refuses to
   send and shows an orange **Transfer limit** warning card in **Home → Send files** plus a floating
   banner naming the selected size; choosing fewer files or splitting the transfer clears it.

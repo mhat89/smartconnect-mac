@@ -580,6 +580,9 @@ final class ShareHubController: NSObject {
             let base = Mode.handle.size
             return Self.dockEdge == .top ? base : NSSize(width: base.height, height: base.width)
         case .expanded:
+            if tab == .clipboard {
+                return NSSize(width: Mode.expanded.size.width, height: 330)
+            }
             if pending.isEmpty && staged.isEmpty {
                 return Mode.expanded.size
             }
@@ -609,6 +612,59 @@ final class ShareHubController: NSObject {
     /// with absolute `/sdcard/...` paths.
     private(set) var staged: [(fileId: String, name: String, path: String, size: UInt64)] = []
     private(set) var stagedChecked: Set<String> = []
+
+    /// Expanded-panel tab (Share Hub lists vs Clipboard history), Windows-style.
+    enum Tab {
+        case share
+        case clipboard
+    }
+    private(set) var tab: Tab = .share
+    /// Texts copied on the phone (newest first) for the Clipboard tab picker.
+    private(set) var clipHistory: [(id: Int64, text: String)] = []
+    private(set) var clipAppliedId: Int64?
+
+    func switchTab(_ newTab: Tab) {
+        guard newTab != tab else { return }
+        tab = newTab
+        if mode == .expanded, let panel {
+            let newSize = currentSize
+            panel.setFrame(NSRect(origin: Self.dockOrigin(size: newSize), size: newSize), display: true)
+            clampToScreen(panel)
+        }
+        reinstall()
+    }
+
+    /// Put a history entry on this Mac's clipboard (daemon writes the pasteboard).
+    func applyClip(id: Int64) {
+        Task {
+            _ = await DaemonClient.shared.clipboardApply(id: id)
+            clipAppliedId = id
+            reinstall()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak self] in
+                guard let self, self.clipAppliedId == id else { return }
+                self.clipAppliedId = nil
+                self.reinstall()
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { [weak self] in
+                guard let self, self.mode == .expanded, self.tab == .clipboard else { return }
+                self.setMode(.handle)
+            }
+        }
+    }
+
+    /// Text dropped onto the panel: send it to the phone's clipboard.
+    func handleDropText(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        setMode(.sending)
+        Task {
+            _ = await DaemonClient.shared.clipboardSend(text: trimmed)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+            guard let self, self.mode == .sending else { return }
+            self.setMode(.handle)
+        }
+    }
 
     func toggleStagedChecked(_ fileId: String) {
         if stagedChecked.contains(fileId) { stagedChecked.remove(fileId) } else { stagedChecked.insert(fileId) }
@@ -730,6 +786,12 @@ final class ShareHubController: NSObject {
             guard let id = row["id"] as? String else { return nil }
             return (id: id, name: row["name"] as? String ?? "Shared file", ageSec: row["ageSec"] as? Int ?? 0)
         }
+        let histReply = await DaemonClient.shared.clipboardHistory()
+        let newHistory: [(id: Int64, text: String)] =
+            (histReply["items"] as? [[String: Any]] ?? []).compactMap { row in
+                guard let id = (row["id"] as? NSNumber)?.int64Value, let text = row["text"] as? String else { return nil }
+                return (id: id, text: text)
+            }
         let newStaged: [(fileId: String, name: String, path: String, size: UInt64)] =
             (reply["staged"] as? [[String: Any]] ?? []).compactMap { row in
                 guard let fileId = row["fileId"] as? String, let path = row["path"] as? String else { return nil }
@@ -737,9 +799,9 @@ final class ShareHubController: NSObject {
                 let name = row["name"] as? String ?? (path as NSString).lastPathComponent
                 return (fileId: fileId, name: name, path: path, size: size)
             }
-        let signature = (newPending.map { "\($0.id)\($0.name)" } + newStaged.map { "\($0.fileId)\($0.size)" })
+        let signature = (newPending.map { "\($0.id)\($0.name)" } + newStaged.map { "\($0.fileId)\($0.size)" } + newHistory.map { "\($0.id):\($0.text.count)" })
             .joined(separator: "|")
-        let oldSignature = (pending.map { "\($0.id)\($0.name)" } + staged.map { "\($0.fileId)\($0.size)" })
+        let oldSignature = (pending.map { "\($0.id)\($0.name)" } + staged.map { "\($0.fileId)\($0.size)" } + clipHistory.map { "\($0.id):\($0.text.count)" })
             .joined(separator: "|")
         let ids = Set(newPending.map(\.id))
         let prunedChecked = checked.intersection(ids)
@@ -750,6 +812,7 @@ final class ShareHubController: NSObject {
         checked = prunedChecked
         staged = newStaged
         stagedChecked = prunedStagedChecked
+        clipHistory = newHistory
         if mode == .expanded, let panel {
             let newSize = currentSize
             if newSize != panel.frame.size {
@@ -862,7 +925,7 @@ final class ShareHubController: NSObject {
 
     private func reinstall() {
         guard let panel else { return }
-        let hosting = NSHostingView(rootView: ShareHubContent(controller: self, mode: mode, targeted: dropTargeted, edge: Self.dockEdge, pending: pending, checked: checked, staged: staged, stagedChecked: stagedChecked, catalog: catalog.filter { !catalogHidden.contains($0.path) }, catalogChecked: catalogChecked, size: currentSize))
+        let hosting = NSHostingView(rootView: ShareHubContent(controller: self, mode: mode, targeted: dropTargeted, edge: Self.dockEdge, pending: pending, checked: checked, staged: staged, stagedChecked: stagedChecked, tab: tab, clipHistory: clipHistory, clipAppliedId: clipAppliedId, catalog: catalog.filter { !catalogHidden.contains($0.path) }, catalogChecked: catalogChecked, size: currentSize))
         // NSHostingView's default sizingOptions resize the window to the
         // content's ideal size (176pt wide for the rotated pill capsule),
         // which left the visual pill floating ~71pt from the docked edge
@@ -1343,6 +1406,9 @@ private struct ShareHubContent: View {
     let checked: Set<String>
     let staged: [(fileId: String, name: String, path: String, size: UInt64)]
     let stagedChecked: Set<String>
+    let tab: ShareHubController.Tab
+    let clipHistory: [(id: Int64, text: String)]
+    let clipAppliedId: Int64?
     let catalog: [(path: String, name: String, size: UInt64)]
     let catalogChecked: Set<String>
     /// The panel size for this mode/edge. Pinning the root to it keeps the
@@ -1405,11 +1471,91 @@ private struct ShareHubContent: View {
 
     @ViewBuilder
     private var expandedBody: some View {
-        if pending.isEmpty && staged.isEmpty {
+        if tab == .clipboard {
+            clipboardBody
+        } else if pending.isEmpty && staged.isEmpty {
             dropArea
         } else {
             listDropArea
         }
+    }
+
+    /// Windows-style tabs under the header: Share Hub lists vs Clipboard history.
+    private var tabsRow: some View {
+        HStack(spacing: 18) {
+            tabButton("Share Hub", .share)
+            tabButton("Clipboard", .clipboard)
+            Spacer()
+        }
+    }
+
+    private func tabButton(_ title: String, _ value: ShareHubController.Tab) -> some View {
+        Button { controller.switchTab(value) } label: {
+            Text(title)
+                .font(.system(size: 13, weight: tab == value ? .bold : .regular))
+                .foregroundStyle(tab == value ? Color.primary : Color.secondary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    /// Clipboard tab: texts copied on the phone (newest first); tap one to put it
+    /// on this Mac's clipboard, ready to paste anywhere.
+    private var clipboardBody: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "doc.on.clipboard")
+                    .font(.system(size: 13, weight: .semibold))
+                Text("Clipboard")
+                    .font(.system(size: 13, weight: .semibold))
+                Spacer()
+                Button { controller.toggleExpanded() } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 11, weight: .bold))
+                }
+                .buttonStyle(.plain)
+                .help("Close the drop area (or drag this header to move the pill)")
+            }
+            .gesture(dragGesture)
+            tabsRow
+            if clipHistory.isEmpty {
+                Text("Copy text on your phone and it will appear here. Tap an entry to put it on this Mac's clipboard, ready to paste.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+            } else {
+                ScrollView {
+                    VStack(spacing: 6) {
+                        ForEach(clipHistory, id: \.id) { item in
+                            Button { controller.applyClip(id: item.id) } label: {
+                                HStack(alignment: .top, spacing: 8) {
+                                    Text(item.text)
+                                        .font(.system(size: 12))
+                                        .lineLimit(3)
+                                        .multilineTextAlignment(.leading)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    if clipAppliedId == item.id {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundStyle(.green)
+                                    }
+                                }
+                                .padding(8)
+                                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .help("Copy this text to this Mac's clipboard")
+                        }
+                    }
+                }
+                .frame(maxHeight: .infinity)
+                Text("Tap an entry to copy it on this Mac, then paste anywhere (⌘V).")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(12)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.primary.opacity(0.12)))
     }
 
     /// Expanded state with phone-shared files waiting: checklist to download the
@@ -1431,6 +1577,7 @@ private struct ShareHubContent: View {
                 .help("Close the drop area (or drag this header to move the pill)")
             }
             .gesture(dragGesture)
+            tabsRow
             if !staged.isEmpty {
                 Text("Shared on your phone")
                     .font(.caption)
@@ -1552,6 +1699,7 @@ private struct ShareHubContent: View {
                 .help("Close the drop area (or drag this header to move the pill)")
             }
             .gesture(dragGesture)
+            tabsRow
             ZStack {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .strokeBorder(targeted ? Color.accentColor : Color.secondary.opacity(0.5),
@@ -1604,7 +1752,8 @@ private final class ShareHubDropDelegate: NSObject, DropDelegate {
     }
 
     func validateDrop(info: DropInfo) -> DropProposal? {
-        info.hasItemsConforming(to: [UTType.fileURL]) ? DropProposal(operation: .copy) : nil
+        (info.hasItemsConforming(to: [UTType.fileURL]) || info.hasItemsConforming(to: [UTType.plainText]))
+            ? DropProposal(operation: .copy) : nil
     }
 
     func dropEntered(info: DropInfo) -> Bool {
@@ -1620,7 +1769,30 @@ private final class ShareHubDropDelegate: NSObject, DropDelegate {
 
     func performDrop(info: DropInfo) -> Bool {
         let providers = info.itemProviders(for: [UTType.fileURL])
-        guard !providers.isEmpty else { return false }
+        if providers.isEmpty {
+            // Plain-text drags go straight to the phone's clipboard.
+            let textProviders = info.itemProviders(for: [UTType.plainText])
+            guard !textProviders.isEmpty else { return false }
+            var pieces: [String] = []
+            let lock = NSLock()
+            let group = DispatchGroup()
+            for provider in textProviders {
+                group.enter()
+                _ = provider.loadObject(ofClass: NSString.self) { object, _ in
+                    if let text = object as? String {
+                        lock.lock()
+                        pieces.append(text)
+                        lock.unlock()
+                    }
+                    group.leave()
+                }
+            }
+            group.notify(queue: .main) { [weak self] in
+                let joined = pieces.joined(separator: "\n")
+                if !joined.isEmpty { self?.controller?.handleDropText(joined) }
+            }
+            return true
+        }
         var urls: [URL] = []
         let lock = NSLock()
         let group = DispatchGroup()
@@ -2359,6 +2531,28 @@ final class DaemonClient: ObservableObject {
 
     func serveStatus() async -> [String: Any] {
         await request("{\"cmd\":\"serve_status\"}")
+    }
+
+    func clipboardHistory() async -> [String: Any] {
+        await request("{\"cmd\":\"clipboard_history\"}")
+    }
+
+    func clipboardApply(id: Int64) async -> [String: Any] {
+        let obj: [String: Any] = ["cmd": "clipboard_apply", "id": id]
+        guard let data = try? JSONSerialization.data(withJSONObject: obj),
+              let line = String(data: data, encoding: .utf8) else {
+            return ["ok": false, "message": "could not encode the request"]
+        }
+        return await request(line)
+    }
+
+    func clipboardSend(text: String) async -> [String: Any] {
+        let obj: [String: Any] = ["cmd": "clipboard_send", "text": text]
+        guard let data = try? JSONSerialization.data(withJSONObject: obj),
+              let line = String(data: data, encoding: .utf8) else {
+            return ["ok": false, "message": "could not encode the request"]
+        }
+        return await request(line)
     }
 
     /// Share Hub pending list (files the phone offered that await the user's

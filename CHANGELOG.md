@@ -10,6 +10,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The READM
 
 ### Added
 
+- macOS: the Share Hub panel gains a **Clipboard** tab (Windows-style): texts copied on
+  the phone collect in a history list — click one to put it on this Mac's clipboard,
+  ready to paste anywhere. Dragging text onto the panel sends it to the phone's
+  clipboard instead. The daemon records the last 20 phone text clips in memory and
+  serves them over `clipboard_history` / `clipboard_apply` / `clipboard_send`.
 - PC→phone folder sharing (`serve`) is now implemented on macOS: the daemon supervises
   `smartconnect-files serve` (NFSv3 over fingerprint-pinned mutual TLS, Lenovo category/
   thumbnail/delete procedures, Trash on delete) and answers the phone's File Station
