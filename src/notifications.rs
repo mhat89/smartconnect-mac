@@ -35,6 +35,7 @@ use crate::status::runtime_dir;
 
 pub const SERVICE_NOTIFY: i64 = 5;
 pub const SERVICE_NOTIFY_WIDGET: i64 = 37;
+
 const TYPE_CUSTOM_VIEW: i64 = 7;
 const BODY_MAX_CHARS: usize = 600;
 /// At most one desktop update per key in this window; the latest frame wins.

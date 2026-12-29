@@ -3727,7 +3727,8 @@ final class ReceivedFilesBridge {
                           let body = obj["data"] as? [String: Any] else { continue }
                     let event = body["event"] as? String ?? ""
                     guard event == "files_received" || event == "file_receive_failed"
-                        || event == "files_sent" || event == "file_send_failed" else { continue }
+                        || event == "files_sent" || event == "file_send_failed"
+                        || event == "notif_sync_stalled" else { continue }
                     DispatchQueue.main.async { @MainActor in
                         ReceivedFilesBridge.shared.present(event: event, body: body)
                     }
@@ -3739,6 +3740,24 @@ final class ReceivedFilesBridge {
     }
 
     @MainActor private func present(event: String, body: [String: Any]) {
+        if event == "notif_sync_stalled" {
+            NSLog("SmartConnect: notifications: sync stalled, watchdog banner")
+            let item = NotificationBannerItem(
+                key: "notif-stalled:\(UUID().uuidString)",
+                service: 5,
+                app: "Notifications",
+                pkg: "notifications",
+                title: "Notifications stopped syncing",
+                body: "No notifications arrived for 12 hours. Open Smart Connect on your phone to resume — its notification listener seems to have stopped.",
+                iconPath: nil,
+                replyable: false,
+                actions: [],
+                otp: nil,
+                isCall: false
+            )
+            NotificationBannerController.shared.show(item, sound: NotificationDelivery.soundEnabled)
+            return
+        }
         if event == "file_receive_failed" {
             let message = body["message"] as? String ?? "The transfer from the phone failed."
             NSLog("SmartConnect: files: transfer failed")

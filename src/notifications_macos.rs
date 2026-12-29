@@ -32,6 +32,54 @@ use crate::status::runtime_dir;
 
 pub const SERVICE_NOTIFY: i64 = 5;
 pub const SERVICE_NOTIFY_WIDGET: i64 = 37;
+
+/// When the last svc 5/37 notification event frame arrived (watchdog reference).
+static LAST_NOTIF_AT: std::sync::LazyLock<Mutex<Option<Instant>>> = std::sync::LazyLock::new(|| Mutex::new(None));
+
+fn note_notif_frame() {
+    *LAST_NOTIF_AT.lock().unwrap() = Some(Instant::now());
+}
+
+/// Silence after which the phone's notification listener is presumed dead and the
+/// watchdog nudges it (prompt frame + Mac banner). Generous on purpose: an idle
+/// phone overnight legitimately stays quiet for hours.
+const STALL_AFTER: Duration = Duration::from_secs(12 * 3600);
+
+/// Notification-sync watchdog (macOS twin of the Linux notifications.rs one): while
+/// the phone stays connected but no svc 5/37 frame arrives for [`STALL_AFTER`], the
+/// phone's notification listener has almost certainly died (Android battery
+/// optimisation unbinds it; observed after ~36 h). No PC message can restart it
+/// (docs/protocol/notifications.md), so we send the protocol's own `cmd 2` prompt
+/// and raise a Mac banner asking the user to open Smart Connect on the phone,
+/// which reliably rebinds the listener. Once per stall episode.
+pub async fn watchdog(daemon: std::sync::Arc<crate::server::Daemon>) {
+    let mut baseline = Instant::now();
+    let mut prompted_for: Option<Instant> = None;
+    loop {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let last = *LAST_NOTIF_AT.lock().unwrap();
+        let reference = last.unwrap_or(baseline);
+        if last.is_some() {
+            baseline = last.unwrap();
+        }
+        if prompted_for.is_some() && prompted_for != last {
+            prompted_for = None; // frames flow again: re-arm for the next stall
+        }
+        if daemon.is_connected() && prompted_for.is_none() && reference.elapsed() >= STALL_AFTER {
+            prompted_for = Some(reference);
+            warn!(
+                idle_secs = reference.elapsed().as_secs(),
+                "notifications: no phone notifications for over 12 h while connected — \
+                 sending the sync prompt and alerting the user to reopen Smart Connect on the phone"
+            );
+            let _ = daemon.to_phone.send((SERVICE_NOTIFY, json!({ "cmd": 2, "version": "1.0" })));
+            let _ = daemon.from_phone.send((
+                crate::proto::SERVICE_LOCAL_EVENTS,
+                json!({ "event": "notif_sync_stalled" }),
+            ));
+        }
+    }
+}
 const TYPE_CUSTOM_VIEW: i64 = 7;
 const BODY_MAX_CHARS: usize = 600;
 /// At most one UI update per key in this window; the latest frame wins.
@@ -124,6 +172,9 @@ impl Notifier {
 
     /// Handles one svc 5/37 frame from the phone.
     pub async fn handle(self: &Arc<Self>, service_id: i64, n: &Value) {
+        if n.get("event").is_some() {
+            note_notif_frame();
+        }
         let Some(key) = n.get("key").and_then(Value::as_str) else {
             info!(service = service_id, "notifications: ignoring frame without key");
             return;

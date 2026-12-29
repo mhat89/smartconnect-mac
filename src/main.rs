@@ -183,6 +183,8 @@ async fn main() -> Result<()> {
         });
     }
     tokio::spawn(smartconnect::pc_lock::run(daemon.clone()));
+    // Notification-sync watchdog: prompt + Mac banner if the phone's listener dies.
+    tokio::spawn(smartconnect::notifications::watchdog(daemon.clone()));
     // Persistence: if the paired phone isn't back shortly after startup, reconnect on our own
     // (Bluetooth works even when the phone app is in the background).
     {
