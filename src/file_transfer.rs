@@ -182,6 +182,100 @@ pub fn on_service2(daemon: Arc<Daemon>, host: IpAddr, data: &Value, clip: &mut c
     });
 }
 
+/// One entry of a smart-share category reply (svc 100, answering our svc 168
+/// cmd 104-110 queries): a file on the phone with its share-relative path.
+#[derive(Clone)]
+struct ShareCatalogItem {
+    name: String,
+    path: String,
+    size: u64,
+    modified: u64,
+    kind: u32,
+}
+
+/// Latest merged smart-share catalog (cmds 105 recent + 108 documents), by path.
+static SHARE_CATALOG: LazyLock<Mutex<(Option<Instant>, Vec<ShareCatalogItem>)>> =
+    LazyLock::new(|| Mutex::new((None, Vec::new())));
+
+/// How long a catalog refresh is reused before re-querying the phone.
+const CATALOG_REFRESH_TTL: Duration = Duration::from_secs(30);
+/// Cap on catalog entries kept/returned (newest first).
+const CATALOG_MAX: usize = 200;
+
+/// Handles a service 100 smart-share category reply: parses the `items` array out of
+/// the double-encoded `data` payload and merges it into the catalog by path.
+pub fn on_share_catalog(data: &Value) {
+    let Some(cmd) = data.get("cmd").and_then(Value::as_i64) else { return };
+    if !(104..=110).contains(&cmd) {
+        return;
+    }
+    let Some(payload) = data.get("data").and_then(Value::as_str) else { return };
+    let Ok(payload) = serde_json::from_str::<Value>(payload) else { return };
+    let Some(items) = payload.get("items").and_then(Value::as_array) else { return };
+    let mut fresh: Vec<ShareCatalogItem> = Vec::new();
+    for item in items {
+        let (Some(name), Some(path)) = (
+            item.get("name").and_then(Value::as_str),
+            item.get("path").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        fresh.push(ShareCatalogItem {
+            name: name.to_owned(),
+            path: path.to_owned(),
+            size: item.get("fileSize").and_then(Value::as_u64).unwrap_or(0),
+            modified: item.get("modifyDate").and_then(Value::as_u64).unwrap_or(0),
+            kind: item.get("type").and_then(Value::as_u64).unwrap_or(0) as u32,
+        });
+    }
+    if fresh.is_empty() {
+        return;
+    }
+    let mut guard = SHARE_CATALOG.lock().unwrap();
+    let mut by_path: std::collections::HashMap<String, ShareCatalogItem> = guard
+        .1
+        .iter()
+        .map(|e| (e.path.clone(), e.clone()))
+        .collect();
+    for e in fresh {
+        by_path.insert(e.path.clone(), e);
+    }
+    let mut merged: Vec<ShareCatalogItem> = by_path.into_values().collect();
+    merged.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.path.cmp(&b.path)));
+    merged.truncate(CATALOG_MAX);
+    *guard = (Some(Instant::now()), merged);
+}
+
+/// Sends the smart-share category queries (105 = recent files, 108 = documents) unless
+/// the catalog is still fresh, then returns the cached catalog as JSON.
+pub fn share_catalog_json(daemon: &Daemon, refresh: bool) -> Value {
+    let fresh = SHARE_CATALOG
+        .lock()
+        .unwrap()
+        .0
+        .is_some_and(|at| at.elapsed() < CATALOG_REFRESH_TTL);
+    if refresh && !fresh && daemon.is_connected() {
+        for cmd in [105_i64, 108] {
+            let frame = json!({ "ver": "1.0", "cmd": cmd, "data": "{}" });
+            let _ = daemon.to_phone.send((168, frame));
+        }
+        SHARE_CATALOG.lock().unwrap().0 = Some(Instant::now());
+    }
+    let guard = SHARE_CATALOG.lock().unwrap();
+    let age = guard.0.map_or(0, |at| at.elapsed().as_secs());
+    let items: Vec<Value> = guard
+        .1
+        .iter()
+        .map(|e| {
+            json!({
+                "name": e.name, "path": e.path, "size": e.size,
+                "modified": e.modified, "kind": e.kind,
+            })
+        })
+        .collect();
+    json!({ "ok": true, "items": items, "ageSec": age })
+}
+
 /// A send-files offer parked for the user to review/download from the Share Hub list.
 #[derive(Clone)]
 struct PendingOffer {

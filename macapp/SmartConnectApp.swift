@@ -580,8 +580,12 @@ final class ShareHubController: NSObject {
             let base = Mode.handle.size
             return Self.dockEdge == .top ? base : NSSize(width: base.height, height: base.width)
         case .expanded:
-            let rows = min(max(pending.count, 0), 5)
-            let height = pending.isEmpty ? Mode.expanded.size.height : CGFloat(min(430, max(220, 124 + rows * 36)))
+            if pending.isEmpty && catalogVisibleCount == 0 {
+                return Mode.expanded.size
+            }
+            let pRows = min(max(pending.count, 0), 5)
+            let cRows = min(max(catalogVisibleCount, 0), 4)
+            let height = CGFloat(min(520, max(240, 210 + pRows * 36 + (catalogVisibleCount > 0 ? 34 + cRows * 36 : 0))))
             return NSSize(width: Mode.expanded.size.width, height: height)
         case .sending:
             return Mode.sending.size
@@ -591,7 +595,76 @@ final class ShareHubController: NSObject {
     /// Files the phone has offered (Share Hub staging), awaiting download choice.
     private(set) var pending: [(id: String, name: String, ageSec: Int)] = []
     private(set) var checked: Set<String> = []
+    /// Smart-share catalog from the phone (recent files + documents), newest first.
+    private(set) var catalog: [(path: String, name: String, size: UInt64)] = []
+    private(set) var catalogChecked: Set<String> = []
+    private(set) var catalogHidden: Set<String> = []
     private var pollTimer: Timer?
+
+    var catalogVisibleCount: Int {
+        catalog.filter { !catalogHidden.contains($0.path) }.count
+    }
+
+    func toggleCatalogChecked(_ path: String) {
+        if catalogChecked.contains(path) { catalogChecked.remove(path) } else { catalogChecked.insert(path) }
+        reinstall()
+    }
+
+    func hideCatalogItem(_ path: String) {
+        catalogHidden.insert(path)
+        catalogChecked.remove(path)
+        if mode == .expanded, let panel {
+            let newSize = currentSize
+            if newSize != panel.frame.size {
+                panel.setFrame(NSRect(origin: Self.dockOrigin(size: newSize), size: newSize), display: true)
+                clampToScreen(panel)
+            }
+        }
+        reinstall()
+    }
+
+    /// Download the checked catalog items from the phone's mounted storage to this
+    /// Mac's receive folder (the mount is the reliable byte path here).
+    func downloadCatalogChecked() {
+        let paths = Array(catalogChecked)
+        guard !paths.isEmpty else { return }
+        setMode(.sending)
+        Task {
+            let reply = await DaemonClient.shared.request("files_status")
+            let vol = (reply["volumes"] as? [String])?.first ?? ""
+            let destDir = DaemonClient.shared.status?.receiveDir
+                ?? ("~/Downloads/Smart Connect" as NSString).expandingTildeInPath
+            let result = await Task.detached(priority: .userInitiated) { () -> (Int, Int) in
+                let fm = FileManager.default
+                try? fm.createDirectory(atPath: destDir, withIntermediateDirectories: true)
+                var ok = 0, failed = 0
+                for path in paths {
+                    let src = (vol as NSString).appendingPathComponent(path)
+                    let name = (path as NSString).lastPathComponent
+                    var dst = (destDir as NSString).appendingPathComponent(name)
+                    var n = 2
+                    while fm.fileExists(atPath: dst) {
+                        let stem = (name as NSString).deletingPathExtension
+                        let ext = (name as NSString).pathExtension
+                        let renamed = ext.isEmpty ? "\(stem) (\(n))" : "\(stem) (\(n)).\(ext)"
+                        dst = (destDir as NSString).appendingPathComponent(renamed)
+                        n += 1
+                    }
+                    do {
+                        try fm.copyItem(atPath: src, toPath: dst)
+                        ok += 1
+                    } catch {
+                        failed += 1
+                    }
+                }
+                return (ok, failed)
+            }.value
+            _ = result
+            catalogChecked.removeAll()
+            setMode(.handle)
+            await refreshPending()
+        }
+    }
 
     func toggleChecked(_ id: String) {
         if checked.contains(id) { checked.remove(id) } else { checked.insert(id) }
@@ -629,13 +702,26 @@ final class ShareHubController: NSObject {
             guard let id = row["id"] as? String else { return nil }
             return (id: id, name: row["name"] as? String ?? "Shared file", ageSec: row["ageSec"] as? Int ?? 0)
         }
-        let signature = newPending.map { "\($0.id)\($0.name)" }.joined(separator: "|")
-        let oldSignature = pending.map { "\($0.id)\($0.name)" }.joined(separator: "|")
+        let catReply = await DaemonClient.shared.sharehubCatalog(refresh: true)
+        let newCatalog: [(path: String, name: String, size: UInt64)] =
+            (catReply["items"] as? [[String: Any]] ?? []).compactMap { row in
+                guard let path = row["path"] as? String else { return nil }
+                let size = (row["size"] as? NSNumber)?.uint64Value ?? 0
+                return (path: path, name: row["name"] as? String ?? (path as NSString).lastPathComponent, size: size)
+            }
+        let signature = (newPending.map { "\($0.id)\($0.name)" } + newCatalog.map { "\($0.path)\($0.size)" })
+            .joined(separator: "|")
+        let oldSignature = (pending.map { "\($0.id)\($0.name)" } + catalog.map { "\($0.path)\($0.size)" })
+            .joined(separator: "|")
         let ids = Set(newPending.map(\.id))
         let prunedChecked = checked.intersection(ids)
-        guard signature != oldSignature || prunedChecked != checked else { return }
+        let catPaths = Set(newCatalog.map(\.path))
+        let prunedCatalogChecked = catalogChecked.intersection(catPaths)
+        guard signature != oldSignature || prunedChecked != checked || prunedCatalogChecked != catalogChecked else { return }
         pending = newPending
         checked = prunedChecked
+        catalog = newCatalog
+        catalogChecked = prunedCatalogChecked
         if mode == .expanded, let panel {
             let newSize = currentSize
             if newSize != panel.frame.size {
@@ -748,7 +834,7 @@ final class ShareHubController: NSObject {
 
     private func reinstall() {
         guard let panel else { return }
-        let hosting = NSHostingView(rootView: ShareHubContent(controller: self, mode: mode, targeted: dropTargeted, edge: Self.dockEdge, pending: pending, checked: checked, size: currentSize))
+        let hosting = NSHostingView(rootView: ShareHubContent(controller: self, mode: mode, targeted: dropTargeted, edge: Self.dockEdge, pending: pending, checked: checked, catalog: catalog.filter { !catalogHidden.contains($0.path) }, catalogChecked: catalogChecked, size: currentSize))
         // NSHostingView's default sizingOptions resize the window to the
         // content's ideal size (176pt wide for the rotated pill capsule),
         // which left the visual pill floating ~71pt from the docked edge
@@ -1227,6 +1313,8 @@ private struct ShareHubContent: View {
     let edge: ShareHubEdge
     let pending: [(id: String, name: String, ageSec: Int)]
     let checked: Set<String>
+    let catalog: [(path: String, name: String, size: UInt64)]
+    let catalogChecked: Set<String>
     /// The panel size for this mode/edge. Pinning the root to it keeps the
     /// hosting view's ideal size equal to the panel size — otherwise the
     /// rotated pill capsule's 176pt layout width becomes the window's
@@ -1287,7 +1375,7 @@ private struct ShareHubContent: View {
 
     @ViewBuilder
     private var expandedBody: some View {
-        if pending.isEmpty {
+        if pending.isEmpty && catalog.isEmpty {
             dropArea
         } else {
             listDropArea
@@ -1313,6 +1401,7 @@ private struct ShareHubContent: View {
                 .help("Close the drop area (or drag this header to move the pill)")
             }
             .gesture(dragGesture)
+            if !pending.isEmpty {
             Text("Shared from your phone — check items to download to this Mac")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -1352,6 +1441,50 @@ private struct ShareHubContent: View {
                 Button("Download") { controller.downloadChecked() }
                     .controlSize(.small)
                     .disabled(checked.isEmpty)
+            }
+            }
+            if !catalog.isEmpty {
+                Divider()
+                Text("Recent on your phone")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                ScrollView {
+                    VStack(spacing: 2) {
+                        ForEach(catalog.prefix(40), id: \.path) { item in
+                            HStack(spacing: 8) {
+                                Toggle("", isOn: Binding(
+                                    get: { catalogChecked.contains(item.path) },
+                                    set: { _ in controller.toggleCatalogChecked(item.path) }))
+                                .labelsHidden()
+                                Text(item.name)
+                                    .font(.system(size: 12))
+                                    .lineLimit(1)
+                                Spacer()
+                                Text(TransferSelection.formatted(item.size))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Button { controller.hideCatalogItem(item.path) } label: {
+                                    Image(systemName: "xmark.circle")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Remove from this list (does not delete the file on the phone)")
+                            }
+                            .padding(.vertical, 3)
+                        }
+                    }
+                }
+                .frame(maxHeight: 144)
+                HStack {
+                    Text("\(catalogChecked.count) selected")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Download") { controller.downloadCatalogChecked() }
+                        .controlSize(.small)
+                        .disabled(catalogChecked.isEmpty)
+                }
             }
             ZStack {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -2207,6 +2340,16 @@ final class DaemonClient: ObservableObject {
 
     func sharehubDownload(ids: [String]) async -> [String: Any] {
         let obj: [String: Any] = ["cmd": "sharehub_download", "ids": ids]
+        guard let data = try? JSONSerialization.data(withJSONObject: obj),
+              let line = String(data: data, encoding: .utf8) else {
+            return ["ok": false, "message": "could not encode the request"]
+        }
+        return await request(line)
+    }
+
+    /// Smart-share catalog (recent + documents on the phone) for the Share Hub list.
+    func sharehubCatalog(refresh: Bool) async -> [String: Any] {
+        let obj: [String: Any] = ["cmd": "sharehub_catalog", "refresh": refresh]
         guard let data = try? JSONSerialization.data(withJSONObject: obj),
               let line = String(data: data, encoding: .utf8) else {
             return ["ok": false, "message": "could not encode the request"]

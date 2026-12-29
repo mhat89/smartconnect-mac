@@ -261,6 +261,12 @@ fn json_command(daemon: std::sync::Arc<Daemon>, v: &serde_json::Value) -> String
         "serve_stop" => daemon.files_serve.stop().to_string(),
         // Share Hub pending list (phone→Mac offers awaiting the user's download choice).
         "sharehub_list" => crate::file_transfer::pending_list_json().to_string(),
+        // Smart-share catalog (recent + documents on the phone) for the Share Hub list;
+        // refresh:true re-queries the phone (throttled in the daemon), reply lands async.
+        "sharehub_catalog" => {
+            let refresh = v.get("refresh").and_then(serde_json::Value::as_bool).unwrap_or(false);
+            crate::file_transfer::share_catalog_json(&daemon, refresh).to_string()
+        }
         "sharehub_download" => {
             let ids: Vec<String> = v
                 .get("ids")

@@ -670,6 +670,11 @@ where
                                     &mut clip,
                                 );
                             }
+                            if msg.service_id == 100 {
+                                // Smart-share category replies (svc 168 cmds 104-110,
+                                // answered on service 100): the Mac Share Hub list source.
+                                crate::file_transfer::on_share_catalog(d);
+                            }
                             if matches!(msg.service_id, notifications::SERVICE_NOTIFY | notifications::SERVICE_NOTIFY_WIDGET) {
                                 if let Some(n) = daemon.notifier.get() {
                                     n.handle(msg.service_id, d).await;
@@ -936,7 +941,11 @@ fn redact(frame: &mut Value) {
     let svc = frame.get("serviceId").and_then(Value::as_i64);
     let src = frame.get("srcServiceId").and_then(Value::as_i64);
     let Some(data) = frame.get_mut("data").and_then(Value::as_object_mut) else { return };
-    let sms = |s: Option<i64>| matches!(s, Some(100 | 204 | 205 | 206));
+    // Service 100 is dual-purpose: Messages status arrives src 204 -> 100 (redact those),
+    // while smart-share replies (svc 168 cmd 103+) also land on 100 and must stay readable
+    // in session logs for protocol debugging.
+    let sms = |s: Option<i64>| matches!(s, Some(204 | 205 | 206));
+    let messages_status = svc == Some(100) && src == Some(204);
     let file_ex = |s: Option<i64>| s == Some(crate::file_transfer::SERVICE_FILE_EX);
     match svc {
         Some(notifications::SERVICE_NOTIFY | notifications::SERVICE_NOTIFY_WIDGET) => {
@@ -944,7 +953,7 @@ fn redact(frame: &mut Value) {
             data.remove("actions");
             data.insert("redacted".into(), json!(true));
         }
-        _ if sms(svc) || sms(src) => {
+        _ if sms(svc) || sms(src) || messages_status => {
             data.retain(|k, _| k == "cmd" || k == "ver" || k == "pId");
             data.insert("redacted".into(), json!(true));
         }
