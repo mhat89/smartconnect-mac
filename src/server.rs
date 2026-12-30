@@ -690,6 +690,11 @@ where
                         let resp = match (msg.service_id, msg.data.as_ref()) {
                             (SERVICE_MANAGER, Some(d)) if d.get("cmd").and_then(Value::as_i64) == Some(1) => {
                                 key_exchanged = true;
+                                // Session verified: start the SMS sync (also sends
+                                // the one-time PC-ready that enables Messages).
+                                // Queued on to_phone, so it goes out after the
+                                // EXCHANGE_KEY reply below, never before it.
+                                crate::sms::request_sync(daemon);
                                 exchange_key(daemon, phone_id, d, true).map(|d| WsMsg::outgoing(device_id, SERVICE_MANAGER, d))
                             }
                             (clipboard::SERVICE_CLIPBOARD, Some(d)) => clip
@@ -733,6 +738,7 @@ where
                 if let Some(d) = exchange_key(daemon, phone_id, &Value::Null, false) {
                     send(tx, log, peer, &WsMsg::outgoing(device_id, SERVICE_MANAGER, d)).await?;
                 }
+                crate::sms::request_sync(daemon);
             }
             cmd = to_phone.recv() => {
                 if let Ok((service_id, data)) = cmd {

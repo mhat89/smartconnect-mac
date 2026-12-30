@@ -143,14 +143,15 @@ of the phone app may behave differently. See [known limitations](#known-limitati
 |---|---|---|
 | Phone notifications with quick reply | ✅ | Reply directly from a floating banner, the menu-bar panel or the Notifications pane. Cards show the source app’s icon and the actions it supports. The recent list is stored locally (`notifications-cache.json`) and survives app restarts. |
 | Copy OTP | ✅ | Smart Connect automatically copies recognised codes to the Mac clipboard and masks them in floating banners. See [Copy OTP](#copy-otp) for manual controls. |
+| Per-app notification sync | 🟡 | Turn individual apps off from the Notifications **Apps** sheet, Settings, or the bell-slash button on a card; muted apps raise no banner and are hidden from the Mac lists (stored in the daemon `notif-mute.json`). |
 | Notification action buttons ("Mark as read", ...) | 🟡 | Sent to the phone through a short, windowless app-streaming session, as the Windows app does. |
 | Open a notification | 🟡 | **Open on Mac** launches a matching local app when available. Otherwise **Open on phone** forwards the request to the phone. |
 | Clipboard text, both ways | ✅ | Password-manager copies (concealed pasteboard types) are never sent to the phone. |
 | Clipboard images and files copied on the phone | 🟡 | The Mac requests the clip over service 9 and receives it via file exchange. It caches images and saves files to the receive folder, placing the image or file URLs on the clipboard. Covered by unit tests. |
 | Files sent from the phone | 🟡 | The Mac downloads incoming offers in the background to `~/Downloads/Smart Connect` by default. Click **Show in Finder** on the banner or see **Settings → Files from phone**. Covered by unit tests. |
 | Sending files to the phone | ✅ | Use **Send files** on Home, **Send** in the panel or the Smart Connect Finder Share extension. The Mac checks the **256 MB / 2,048-file** limits before offering a transfer. The phone pulls the archive and reports completion. See [file exchange](docs/protocol/file-exchange.md). |
-| SMS (threads, conversation, send, mark read) | 🟡 | Opening a conversation marks it read. Messages and contact names are stored locally in `sms-cache.json` so you can browse them offline. |
-| Calling UI | 🟡 | The incoming card and menu-bar indicator disappear if the phone disconnects during a call. See [Calling](#calling) for audio and controls. |
+| SMS (threads, conversation, send, mark read) | 🟡 | Opening a conversation marks it read. New incoming texts also arrive as notifications (banner, inline Reply, Copy OTP; sync starts automatically on connect). Messages and contact names are stored locally in `sms-cache.json` so you can browse them offline. |
+| Calling UI | 🟡 | The floating call card has a ✕ Dismiss (controls stay in the menu-bar pill) and disappears with the pill if the phone disconnects during a call. See [Calling](#calling) for audio and controls. |
 
 **Mirroring and app streaming**
 

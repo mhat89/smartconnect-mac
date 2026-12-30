@@ -152,6 +152,13 @@ fn watched(services: &[i64], svc: i64) -> bool {
     services.contains(&svc) || (services.is_empty() && svc >= 0)
 }
 
+/// SMS `requestId`s: the phone echoes them in its send acks, so they must be
+/// unique per send (shared by `sms_send` and notification replies to SMS).
+fn next_sms_request_id() -> i64 {
+    static NEXT_REQ: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+    (std::process::id() as i64 % 1000) * 100_000 + NEXT_REQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+}
+
 fn json_command(daemon: std::sync::Arc<Daemon>, v: &serde_json::Value) -> String {
     let s = |k: &str| v.get(k).and_then(serde_json::Value::as_str).unwrap_or_default();
     let wants_sync = |v: &serde_json::Value| v.get("sync").and_then(serde_json::Value::as_bool).unwrap_or(true);
@@ -163,6 +170,21 @@ fn json_command(daemon: std::sync::Arc<Daemon>, v: &serde_json::Value) -> String
             }
             if key.is_empty() || text.trim().is_empty() {
                 return json!({ "ok": false, "message": "empty reply" }).to_string();
+            }
+            // Synthetic SMS notifications (`sms|<kind>|<id>|<thread>`, see
+            // sms.rs): reply through the Messages service, not a phone
+            // notification RemoteInput action.
+            if let Some(thread) = key.strip_prefix("sms|").and_then(|r| r.rsplit('|').next()) {
+                let to = {
+                    let st = crate::sms::store().lock().unwrap();
+                    st.thread(thread).last().map(|m| m.counterpart().to_owned()).unwrap_or_default()
+                };
+                if to.is_empty() {
+                    return json!({ "ok": false, "message": "unknown SMS thread for this notification" }).to_string();
+                }
+                let req = next_sms_request_id();
+                let _ = daemon.to_phone.send((crate::sms::SERVICE_MESSAGE, crate::sms::send_sms(req, &[to.clone()], text, -1)));
+                return json!({ "ok": true, "message": "sms reply handed to phone", "requestId": req, "to": to }).to_string();
             }
             let svc = daemon.status.notification_service(key).unwrap_or(crate::notifications::SERVICE_NOTIFY);
             let _ = daemon.to_phone.send((svc, crate::notifications::reply_command(key, text)));
@@ -378,8 +400,7 @@ fn json_command(daemon: std::sync::Arc<Daemon>, v: &serde_json::Value) -> String
             if to.is_empty() || text.trim().is_empty() {
                 return json!({ "ok": false, "message": "sms_send needs number (or known thread) and text" }).to_string();
             }
-            static NEXT_REQ: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
-            let req = (std::process::id() as i64 % 1000) * 100_000 + NEXT_REQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let req = next_sms_request_id();
             let _ = daemon.to_phone.send((crate::sms::SERVICE_MESSAGE, crate::sms::send_sms(req, &[to.clone()], text, -1)));
             json!({ "ok": true, "message": "sms handed to phone", "requestId": req, "to": to }).to_string()
         }

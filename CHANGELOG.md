@@ -10,12 +10,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The READM
 
 ### Added
 
+- macOS: per-app notification sync — a searchable **Notification sync** sheet (Notifications
+  header **Apps** button, Settings → Notifications → Manage…, or the bell-slash button on a
+  notification card) turns individual apps off; muted apps raise no banner/sound and are hidden
+  from the Mac lists, backed by the daemon's existing `notif-mute.json`. The floating call
+  banner also gained a ✕ Dismiss button (hides it for the rest of the call; the menu-bar pill
+  keeps the controls).
+- Incoming SMS/MMS now arrive as phone-style notifications (banner, Notifications entry, inline
+  Reply through Messages, Copy OTP for codes, Open jumps to the conversation) and SMS sync
+  starts automatically on connect. Only live new messages notify — history syncs, sent echoes
+  and repeats never do, and DND suppresses the notification while keeping the local cache.
 - macOS: this Mac's screen on the phone as a second display (svc 202): the panel's
   **Main**/**Extend** buttons and the Phone page's **Main display**/**Extend display**
   buttons start the bundled `smartconnect-display` helper (AVFoundation capture →
   H.264 → WebRTC answerer; Extend creates a virtual display at the phone panel's
   size (`CGVirtualDisplay`, like an HDMI dummy plug) as this Mac's second screen).
-  requested on the phone (`cmd 50`) launches it via the daemon too. Main display and
+  A start requested on the phone (`cmd 50`) launches it via the daemon too. Main display and
   touch injection (tap on the phone clicks/drags/scrolls on this Mac, via raw SCTP
   tap + CGEvents) are verified live on a real phone.
 - macOS: the Share Hub panel gains a **Clipboard** tab (Windows-style): texts copied on

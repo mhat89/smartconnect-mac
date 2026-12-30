@@ -290,7 +290,10 @@ which apps it forwards.
   Phone page whenever the phone is ringing or in a call (never an Open, and banner taps do
   nothing, so the dialer app is never streamed for a call). Call notifications skip the plain
    system banner entirely — the floating card replaces it. Also, while the phone rings or is in
-   a call a **menu-bar call pill** appears in the status bar (red *Incoming* / green phone glyph
+   The floating call card has a **✕ Dismiss** button (top-left of the card) that hides it for the
+  rest of that call while the menu-bar pill keeps the call controls; a new call shows the banner
+  again. While the phone rings or is in
+  a call a **menu-bar call pill** appears in the status bar (red *Incoming* / green phone glyph
    with a live timer, iOS's in-call pill); it opens a popover with the caller's avatar, name,
    the dialer's detail line (caller ID) and a running timer, plus **Mute** (mutes the Mac's
    default input — real mic mute for a call routed through the Mac over Bluetooth HFP),
@@ -323,6 +326,11 @@ which apps it forwards.
   sends only your own picture with them, never the sender's.
 - **Per-app mute** (🟡): a muted app produces no desktop popups. Its notifications still appear in
   the GTK app and the Noctalia panel.
+  - **macOS app:** the *Apps* button in the Notifications header (or **Settings → Notifications →
+    Notification sync per app → Manage…**) opens a searchable sheet with one switch per phone
+    app, plus **Turn all off** / **Turn all on**. A bell-slash button on any notification card
+    turns that app off in one tap. Muted apps are also hidden from the Mac's notification lists
+    (banners are already dropped by the daemon).
   - **GTK app:** a notification's **⋯** menu has *Mute app* (and *Unmute* once muted). The *Muted apps*
     list at the top of the *Notifications* page has an **Unmute** button per app.
   - **Noctalia:** the bell-off button on a notification in the panel (highlighted while muted), and
@@ -361,6 +369,16 @@ chip next to the timestamp that copies just the digits (turns into a green **Cop
 detection needs the keyword (`otp`, `code`, `pin`, `passcode`, `password`) within a short distance
 before the digits, or a body that is only the code, so transaction ids and dates don't trigger it.
 Links in a message render as hyperlinks (blue, underlined) and open in the browser when clicked.
+
+**Incoming SMS as notifications:** a new text arrives like any phone notification — floating
+banner with the sender/contact name, an entry in the Notifications lists, inline **Reply**
+(sent through Messages) and the usual Copy OTP handling for codes (masked in banners) — and
+**Open** jumps straight to that conversation in the Messages page. This only fires for live
+new arrivals: opening the app after a reconnect never re-notifies the synced history, sent
+messages never notify, and Do Not Disturb suppresses the notification while the message still
+lands in the local cache. SMS sync starts automatically on connect (which also enables
+Messages for this PC the first time), so texts arrive without opening the Messages page first.
+
 The menu-bar panel has a compact **Messages** card with
 the same list and inline composer (the newest 8 conversations; tap a thread to read/reply, chevron
 back to the list). MMS bodies are shown; media parts are not.

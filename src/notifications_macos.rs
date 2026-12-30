@@ -282,6 +282,9 @@ impl Notifier {
             "picture": picture,
             "actions": actions,
             "isCall": is_call,
+            // Synthetic SMS notifications (see sms.rs): the app must not
+            // suppress them as a Mac-app counterpart of Messages.
+            "isSMS": key.starts_with("sms|"),
         });
         self.shown.lock().unwrap().seen.insert(key.to_owned());
         self.shown_text.lock().unwrap().insert(key.to_owned(), (title.clone(), body.clone(), app.clone()));

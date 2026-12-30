@@ -192,6 +192,11 @@ pub struct SmsState {
     pub send_availability: Option<Value>,
     /// Recent `cmd 5`/`cmd 6` replies, newest first.
     pub send_results: Vec<Value>,
+    /// Received messages first seen in a live `cmd 7` add, awaiting drain by
+    /// `spawn_collector` (which turns them into notifications). Sync replies
+    /// (`cmd 11`/`29`) never land here, so history never notifies.
+    #[serde(skip)]
+    pub new_inbound: Vec<Msg>,
     /// Set when the messages or names kept in the local backup changed.
     #[serde(skip)]
     dirty: bool,
@@ -247,7 +252,24 @@ impl SmsState {
                 self.dirty = true;
             }
             Some(cmd::MESSAGES_CHANGED) => {
-                self.upsert(kind_of(&data), bean_list(&data), false);
+                let kind = kind_of(&data);
+                let list = bean_list(&data);
+                // Live adds (`action: 1`; missing on older phones) of received
+                // messages we have never seen are new inbound SMS: collect them
+                // for a notification. Updates/repeats and our own sent echoes
+                // are not new.
+                let action = data.get("action").and_then(Value::as_i64);
+                if action == Some(1) || action.is_none() {
+                    for b in list.iter().filter_map(|b| Msg::parse(kind, b)) {
+                        if b.message_type == MSG_RECEIVED
+                            && !self.messages.contains_key(&(kind, b.id))
+                            && !self.new_inbound.iter().any(|m| m.kind == kind && m.id == b.id)
+                        {
+                            self.new_inbound.push(b);
+                        }
+                    }
+                }
+                self.upsert(kind, list, false);
                 self.dirty = true;
             }
             Some(cmd::MMS_PARTS) => {
@@ -344,6 +366,37 @@ impl SmsState {
         let mut v: Vec<&Msg> = self.messages.values().filter(|m| m.thread() == key).collect();
         v.sort_by_key(|m| m.date);
         v
+    }
+
+    /// Drains the inbound messages collected from live `cmd 7` adds.
+    pub fn take_new_inbound(&mut self) -> Vec<Msg> {
+        std::mem::take(&mut self.new_inbound)
+    }
+
+    /// A service-5-shaped notification frame for one inbound message, so it
+    /// reaches the status list and the desktop notifier like a phone
+    /// notification. The key's trailing part is the thread key: reply/open
+    /// route back to this conversation (see control `reply`).
+    pub fn notification_frame(&self, m: &Msg) -> Value {
+        let thread = m.thread();
+        let title = self
+            .names
+            .get(&thread)
+            .filter(|n| !n.is_empty())
+            .map(String::as_str)
+            .unwrap_or_else(|| m.counterpart())
+            .to_owned();
+        json!({
+            "event": 0,
+            "key": format!("sms|{}|{}|{}", m.kind, m.id, thread),
+            "data": {
+                "apk_name": "Messages",
+                "package_name": "com.google.android.apps.messaging",
+                "title": title,
+                "content": m.body,
+            },
+            "actions": [{ "action_id": 0, "action_name": "Reply", "remote_input": true }],
+        })
     }
 
     pub fn snapshot(&self) -> Value {
@@ -498,6 +551,21 @@ pub fn spawn_collector(daemon: Arc<Daemon>) {
                     if became_enabled && PENDING_SYNC.swap(false, std::sync::atomic::Ordering::SeqCst) {
                         request_sync(&daemon);
                     }
+                    // New inbound messages become phone-style notifications
+                    // (banner + list entry, with Reply/Copy OTP downstream),
+                    // unless DND is on — the cache above still kept them.
+                    let frames: Vec<Value> = {
+                        let mut st = store().lock().unwrap();
+                        st.take_new_inbound().iter().map(|m| st.notification_frame(m)).collect()
+                    };
+                    if !frames.is_empty() && !daemon.dnd() {
+                        for f in &frames {
+                            daemon.status.apply(crate::notifications::SERVICE_NOTIFY, f);
+                            if let Some(n) = daemon.notifier.get() {
+                                n.handle(crate::notifications::SERVICE_NOTIFY, f).await;
+                            }
+                        }
+                    }
                 }
                 Err(RecvError::Lagged(n)) => tracing::warn!(n, "sms: skipped phone frames"),
                 Err(RecvError::Closed) => return,
@@ -569,6 +637,31 @@ mod tests {
         assert!(st.enabled());
         // Unrelated frames are ignored.
         assert!(!st.apply(25, &json!({"cmd":1,"battery":50})));
+    }
+
+    #[test]
+    fn live_adds_collect_inbound_once_and_frame_as_notification() {
+        let mut st = SmsState::default();
+        // History sync never collects.
+        st.apply(204, &json!({"ver":"5.0","cmd":29,"pId":110,"data":{"action":4,"type":1,"currentBatch":1,
+            "messageBeanList":[bean(1,1,"5555550123","me","old",1000,1)]}}));
+        assert!(st.take_new_inbound().is_empty());
+        // A live add of a received message collects exactly once.
+        let add = json!({"ver":"5.0","cmd":7,"pId":110,"data":{"action":1,"type":1,
+            "messageBeanList":[bean(2,1,"5555550123","me","your code is 482913",2000,0), bean(3,2,"me","5555550123","sent echo",2100,1)]}});
+        st.apply(204, &add);
+        st.apply(204, &add); // repeat: already known, not collected again
+        let inbound = st.take_new_inbound();
+        assert_eq!(inbound.len(), 1);
+        assert_eq!(inbound[0].id, 2);
+        let frame = st.notification_frame(&inbound[0]);
+        assert_eq!(frame["event"], 0);
+        assert_eq!(frame["key"], "sms|1|2|5555550123");
+        assert_eq!(frame["data"]["package_name"], "com.google.android.apps.messaging");
+        assert_eq!(frame["data"]["title"], "5555550123");
+        assert_eq!(frame["data"]["content"], "your code is 482913");
+        assert_eq!(frame["actions"][0]["remote_input"], true);
+        assert!(st.take_new_inbound().is_empty());
     }
 
     #[test]

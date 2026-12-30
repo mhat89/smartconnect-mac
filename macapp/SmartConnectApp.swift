@@ -158,6 +158,9 @@ struct PhoneNotification: Codable, Identifiable, Hashable {
     /// True when the phone sent a call-style (type 6) frame: no Open, call action pills instead.
     /// Optional because the daemon's status snapshot has no such field.
     var isCall: Bool?
+    /// True for synthetic SMS notifications created by the daemon from Messages
+    /// service traffic (`sms|…` keys): never suppressed as a Mac-app counterpart.
+    var isSMS: Bool?
     /// The phone's own action buttons (bridged with the frame): accept/decline/silence match by
     /// name. Optional for the same reason.
     var actions: [NotificationAction]?
@@ -352,6 +355,10 @@ final class CallPanelController: NSObject {
     private var panel: NSPanel?
     private var shownKey: String?
     private var lastShown: PhoneNotification?
+    /// Key of the call whose banner the user dismissed with ✕: hidden for the
+    /// rest of that call (ringing → ongoing included); the menu-bar call pill
+    /// keeps the controls. Cleared when no call is active or a new call arrives.
+    private var dismissedKey: String?
     private var timer: Timer?
 
     func start() {
@@ -369,7 +376,20 @@ final class CallPanelController: NSObject {
         let daemon = DaemonClient.shared
         guard daemon.status?.connected == true,
               let call = daemon.ringingCall ?? daemon.ongoingCall else {
+            dismissedKey = nil
             dismiss()
+            return
+        }
+        if dismissedKey != nil && dismissedKey != call.key {
+            dismissedKey = nil // a different call: show its banner again
+        }
+        if dismissedKey == call.key {
+            if panel != nil {
+                panel?.orderOut(nil)
+                panel = nil
+            }
+            shownKey = call.key
+            lastShown = call
             return
         }
         // Reinstall only on real changes (new key, or the same key's frame gained content), so
@@ -396,7 +416,7 @@ final class CallPanelController: NSObject {
             panel = p
         }
         let hosting = NSHostingView(rootView:
-            CallPanelContent()
+            CallPanelContent(onDismiss: { [weak self] in self?.dismissPanel() })
                 .environmentObject(DaemonClient.shared)
         )
         panel?.contentView = hosting
@@ -414,6 +434,15 @@ final class CallPanelController: NSObject {
         panel.orderFront(nil)
     }
 
+    /// ✕ on the banner: hide it for the rest of this call (see `dismissedKey`).
+    func dismissPanel() {
+        dismissedKey = shownKey ?? lastShown?.key
+        guard panel != nil else { return }
+        panel?.orderOut(nil)
+        panel = nil
+        NSLog("SmartConnect: call: call card dismissed by user (pill keeps the controls)")
+    }
+
     private func dismiss() {
         guard panel != nil else { return }
         panel?.orderOut(nil)
@@ -427,6 +456,22 @@ final class CallPanelController: NSObject {
 private struct CallPanelContent: View {
     fileprivate var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
     private var daemon: DaemonClient { _daemon.wrappedValue }
+    /// ✕ button: hide this banner for the rest of the call (pill keeps controls).
+    var onDismiss: () -> Void = {}
+
+    private var dismissButton: some View {
+        Button(action: onDismiss) {
+            Image(systemName: "xmark")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(.secondary)
+                .frame(width: 20, height: 20)
+                .background(Circle().fill(Color.primary.opacity(0.10)))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help("Dismiss — call controls stay in the menu bar")
+        .accessibilityLabel("Dismiss call banner")
+    }
 
     var body: some View {
         if let ringing = daemon.ringingCall {
@@ -440,6 +485,7 @@ private struct CallPanelContent: View {
     /// buttons at the right.
     private func ringingCard(_ call: PhoneNotification) -> some View {
         HStack(spacing: 12) {
+            dismissButton
             CallAvatar(note: call, size: 44)
             VStack(alignment: .leading, spacing: 2) {
                 Text(call.title)
@@ -474,6 +520,7 @@ private struct CallPanelContent: View {
     private func ongoingCard(_ call: PhoneNotification) -> some View {
         let start = daemon.ongoingCallSince ?? Date()
         return HStack(spacing: 12) {
+            dismissButton
             CallAvatar(note: call, size: 42)
             VStack(alignment: .leading, spacing: 1) {
                 Text(call.title)
@@ -2260,6 +2307,9 @@ final class DaemonClient: ObservableObject {
     @Published var handledKeys: Set<String> = []
     /// Keys hidden on purpose via the per-row clear button, whatever list they came from.
     private var hiddenKeys: Set<String> = []
+    /// Apps whose notifications the user turned off (daemon `notif_mute` list):
+    /// no banners (the daemon drops those) and hidden from every list here.
+    @Published var mutedApps: Set<String> = []
     /// The phone's ongoing call: a call notification that no longer carries an Answer action
     /// (Android re-shapes the same key after pick-up). Drives the ongoing-call indicators.
     @Published var ongoingCall: PhoneNotification?
@@ -2274,7 +2324,7 @@ final class DaemonClient: ObservableObject {
     private var started = false
 
     /// All known notifications, newest first, de-duplicated by key, with the hidden ones filtered.
-    var recentNotifications: [PhoneNotification] {
+    var allRecentNotifications: [PhoneNotification] {
         var seen = Set<String>()
         var out: [PhoneNotification] = []
         for note in bridgeNotifications + (status?.notifications ?? [])
@@ -2282,6 +2332,40 @@ final class DaemonClient: ObservableObject {
             out.append(note)
         }
         return Array(out.prefix(300))
+    }
+
+    /// The list every surface shows: muted apps are hidden (their banners are
+    /// already dropped by the daemon; this hides the list entries too).
+    var recentNotifications: [PhoneNotification] {
+        allRecentNotifications.filter { $0.pkg.isEmpty || !mutedApps.contains($0.pkg) }
+    }
+
+    /// Loads the daemon's per-app mute list (`notif_mute` without a pkg lists it).
+    func refreshMutedApps() async {
+        let reply = await request("{\"cmd\":\"notif_mute\"}")
+        if let list = reply["muted"] as? [String] {
+            mutedApps = Set(list)
+        }
+    }
+
+    /// Mutes or unmutes one app on the daemon, optimistically in the UI.
+    func setAppMuted(_ pkg: String, _ mute: Bool) async {
+        guard !pkg.isEmpty else { return }
+        let before = mutedApps
+        if mute { mutedApps.insert(pkg) } else { mutedApps.remove(pkg) }
+        let obj: [String: Any] = ["cmd": "notif_mute", "pkg": pkg, "mute": mute]
+        guard let data = try? JSONSerialization.data(withJSONObject: obj),
+              let line = String(data: data, encoding: .utf8) else {
+            mutedApps = before
+            return
+        }
+        let reply = await request(line)
+        if let list = reply["muted"] as? [String] {
+            mutedApps = Set(list)
+        } else if reply["ok"] as? Bool == false {
+            mutedApps = before
+            lastMessage = reply["message"] as? String ?? "Couldn't update notification sync for \(pkg)."
+        }
     }
 
     func note(_ note: PhoneNotification) {
@@ -2410,7 +2494,11 @@ final class DaemonClient: ObservableObject {
                        let status = try? JSONDecoder().decode(PhoneStatus.self, from: data) {
                         Task { @MainActor in
                             self.status = status
+                            let wasOnline = self.online
                             self.online = true
+                            if !wasOnline {
+                                Task { await self.refreshMutedApps() }
+                            }
                             if !status.connected {
                                 self.clearCalls()
                             }
@@ -2694,6 +2782,12 @@ final class DaemonClient: ObservableObject {
     /// untouched.
     func openOnPhone(key: String, service: Int, app: String? = nil, pkg: String? = nil) {
         markHandled(key: key)
+        // Synthetic SMS notifications open their conversation in Messages.
+        if key.hasPrefix("sms|"),
+           let thread = key.split(separator: "|").last.map(String.init), !thread.isEmpty {
+            WindowActionBridge.shared.openMessages(thread: thread)
+            return
+        }
         if let url = MacAppCounterpart.macAppURL(app: app, pkg: pkg) {
             NSLog("SmartConnect: notifications: opening Mac app \(url.lastPathComponent) for \(pkg ?? app ?? key)")
             NSWorkspace.shared.open(url)
@@ -2741,6 +2835,7 @@ struct NotificationFrame: Codable {
     var picture: String?
     var actions: [NotificationAction]?
     var isCall: Bool?
+    var isSMS: Bool?
 }
 
 /// One phone notification shown in a custom floating banner. Unlike UNUserNotificationCenter,
@@ -3451,7 +3546,7 @@ final class NotificationBridge: NSObject {
         let app = frame.app ?? "Phone"
         // The same app open on the Mac makes mirrored phone notifications redundant noise
         // (WhatsApp desktop already shows its own): drop these before any banner or list.
-        if MacAppCounterpart.counterpartRunning(app: frame.app, pkg: frame.pkg) {
+        if frame.isSMS != true, MacAppCounterpart.counterpartRunning(app: frame.app, pkg: frame.pkg) {
             NSLog("SmartConnect: notifications: suppressing \(app) notification \(key) — its Mac app is open")
             DaemonClient.shared.markHandled(key: key)
             UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [key])
@@ -3471,6 +3566,7 @@ final class NotificationBridge: NSObject {
             body: body,
             replyable: frame.replyable == true,
             isCall: frame.isCall,
+            isSMS: frame.isSMS,
             actions: frame.actions,
             picture: frame.picture,
             icon: frame.icon
@@ -4090,6 +4186,8 @@ final class WindowActionBridge: ObservableObject {
     @Published var requestedSection: Int?
     /// Ask the main window's Phone page to present the pairing QR sheet.
     @Published var requestedPairing = false
+    /// SMS thread (thread key) the Messages pane should select next.
+    @Published var requestedThread: String?
 
     func openMain() {
         AppDelegate.shared?.showMainWindow()
@@ -4101,6 +4199,12 @@ final class WindowActionBridge: ObservableObject {
     }
 
     /// Pair from the menu bar: generate the payload and make the window's Phone page show the QR.
+    /// Open the Messages pane on one conversation (from an SMS notification).
+    func openMessages(thread: String) {
+        requestedThread = thread
+        openSection(3)
+    }
+
     func openPairing() {
         DaemonClient.shared.pair()
         requestedSection = 1
@@ -9595,6 +9699,96 @@ enum QRCode {
     }
 }
 
+/// Per-app notification sync: one switch per phone app, backed by the daemon's
+/// `notif_mute` list (shared with the control socket). Muted apps raise no
+/// banners (the daemon drops them) and are hidden from every list in the app.
+private struct NotificationAppsView: View {
+    fileprivate var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
+    private var daemon: DaemonClient { _daemon.wrappedValue }
+    fileprivate var _host: ObservedObject<StreamHost> = ObservedObject(wrappedValue: StreamHost.shared)
+    private var host: StreamHost { _host.wrappedValue }
+    @State private var searchText = ""
+
+    private struct Row: Identifiable {
+        var pkg: String
+        var name: String
+        var id: String { pkg }
+    }
+
+    private var rows: [Row] {
+        var byPkg: [String: String] = [:]
+        for app in host.apps {
+            byPkg[app.pkg] = app.name
+        }
+        for note in daemon.allRecentNotifications where !note.pkg.isEmpty {
+            if byPkg[note.pkg] == nil {
+                byPkg[note.pkg] = note.app.isEmpty ? note.pkg : note.app
+            }
+        }
+        for pkg in daemon.mutedApps where byPkg[pkg] == nil {
+            byPkg[pkg] = pkg
+        }
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return byPkg.map { Row(pkg: $0.key, name: $0.value) }
+            .filter { q.isEmpty || $0.name.lowercased().contains(q) || $0.pkg.lowercased().contains(q) }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Notification sync per app").font(.headline)
+                Spacer()
+                Button("Turn all off") {
+                    let pkgs = rows.map(\.pkg)
+                    Task { for pkg in pkgs { await daemon.setAppMuted(pkg, true) } }
+                }
+                .controlSize(.small)
+                .disabled(rows.isEmpty)
+                Button("Turn all on") {
+                    let pkgs = Array(daemon.mutedApps)
+                    Task { for pkg in pkgs { await daemon.setAppMuted(pkg, false) } }
+                }
+                .controlSize(.small)
+                .disabled(daemon.mutedApps.isEmpty)
+            }
+            TextField("Search apps…", text: $searchText)
+                .textFieldStyle(.roundedBorder)
+            if rows.isEmpty {
+                Text("No apps yet — connect the phone and wait for its app list or a first notification.")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(rows) { row in
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(row.name).font(.system(size: 13, weight: .medium)).lineLimit(1)
+                                    Text(row.pkg).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                                }
+                                Spacer()
+                                Toggle("", isOn: Binding(
+                                    get: { !daemon.mutedApps.contains(row.pkg) },
+                                    set: { on in Task { await daemon.setAppMuted(row.pkg, !on) } }
+                                ))
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                            }
+                            .padding(.vertical, 3)
+                        }
+                    }
+                }
+            }
+            Text("Off hides that app's banners and list entries on this Mac. The phone keeps its own notification settings; this list is stored in the daemon (`notif-mute.json`).")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(20)
+        .frame(width: 560, height: 520)
+        .onAppear { Task { await daemon.refreshMutedApps() } }
+    }
+}
+
 struct NotificationsView: View {
     let embedded: Bool
     fileprivate var _daemon: EnvironmentObject<DaemonClient> = EnvironmentObject()
@@ -9616,6 +9810,11 @@ struct NotificationsView: View {
     /// Keys whose "Copy OTP" pill just showed "Copied"; reset after 1.5 s (Messages-page style).
     fileprivate var _copied: State<Set<String>> = State(initialValue: [])
     private var copied: Set<String> { _copied.wrappedValue }
+    fileprivate var _showApps: State<Bool> = State(initialValue: false)
+    private var showApps: Bool {
+        get { _showApps.wrappedValue }
+        nonmutating set { _showApps.wrappedValue = newValue }
+    }
 
     var body: some View {
         let all = daemon.recentNotifications
@@ -9671,6 +9870,11 @@ struct NotificationsView: View {
             .padding(20)
             .frame(width: 420)
         }
+        .sheet(isPresented: _showApps.projectedValue) {
+            NotificationAppsView()
+                .environmentObject(daemon)
+        }
+        .onAppear { Task { await daemon.refreshMutedApps() } }
     }
 
     /// A roomy header: page title when standalone, or a quiet summary when a Home pane already
@@ -9702,6 +9906,17 @@ struct NotificationsView: View {
                 }
             }
             Spacer(minLength: 0)
+            Button {
+                showApps = true
+            } label: {
+                Label("Apps", systemImage: "bell.slash")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+            }
+            .buttonStyle(.plain)
+            .glassSurface(cornerRadius: 12, interactive: true)
+            .help("Notification sync per app — turn individual apps off")
             if !handled.isEmpty {
                 Button {
                     daemon.removeAllHandled()
@@ -9785,6 +10000,20 @@ struct NotificationsView: View {
                                 .background(Capsule().fill(Color.primary.opacity(0.07)))
                         }
                         Spacer(minLength: 4)
+                        if !note.pkg.isEmpty {
+                            Button {
+                                Task { await daemon.setAppMuted(note.pkg, true) }
+                            } label: {
+                                Image(systemName: "bell.slash")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 24, height: 24)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("Turn off notifications from \(note.app.isEmpty ? note.pkg : note.app)")
+                            .accessibilityLabel("Turn off notifications from this app")
+                        }
                         if isHandled {
                             removeButton(note)
                         }
@@ -10053,6 +10282,8 @@ struct MessagesView: View {
     }
     fileprivate var _copiedId: State<Int?> = State(initialValue: nil)
     private var copiedId: Int? { _copiedId.wrappedValue }
+    fileprivate var _bridge: ObservedObject<WindowActionBridge> = ObservedObject(wrappedValue: WindowActionBridge.shared)
+    private var bridge: WindowActionBridge { _bridge.wrappedValue }
 
     private static let dateFmt: DateFormatter = {
         let f = DateFormatter()
@@ -10097,6 +10328,19 @@ struct MessagesView: View {
         }
         .padding(embedded ? 0 : 8)
         .onAppear { Task { await refreshThreads(sync: true); await refreshThread(sync: false) } }
+        .onAppear {
+            if let thread = bridge.requestedThread, !thread.isEmpty {
+                bridge.requestedThread = nil
+                _selected.wrappedValue = thread
+                Task { await refreshThread(sync: false) }
+            }
+        }
+        .onChange(of: bridge.requestedThread) { thread in
+            guard let thread, !thread.isEmpty else { return }
+            bridge.requestedThread = nil
+            _selected.wrappedValue = thread
+            Task { await refreshThread(sync: false) }
+        }
         .onChange(of: daemon.status?.connected == true) { connected in
             guard connected else { return }
             Task { await refreshThreads(sync: true); await refreshThread(sync: false) }
@@ -12273,6 +12517,11 @@ struct SettingsView: View {
     init(embedded: Bool = false) {
         self.embedded = embedded
     }
+    fileprivate var _showNotifApps: State<Bool> = State(initialValue: false)
+    private var showNotifApps: Bool {
+        get { _showNotifApps.wrappedValue }
+        nonmutating set { _showNotifApps.wrappedValue = newValue }
+    }
     fileprivate var _launchAtLogin: State<Bool> = State(initialValue: SMAppService.mainApp.status == .enabled)
     private var launchAtLogin: Bool {
         get { _launchAtLogin.wrappedValue }
@@ -12536,6 +12785,17 @@ struct SettingsView: View {
                     UserDefaults.standard.set(value, forKey: NotificationDelivery.key)
                 }
                 Text("How the phone's notifications reach the Mac. **Banner and sound** (the default) shows a floating banner with the source app's icon and plays the alert sound; **Banner only** shows the banner quietly; **Off** raises no banner and no sound — the notification still appears in SmartConnect's own Notifications page. Calls keep their floating card in every mode. For a blanket silence, use the **DND** button in the menu-bar panel or on the Phone page: it turns the phone's do-not-disturb on for this Mac so the phone stops sending notifications entirely (including calls) until DND is turned off.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                LabeledContent("Notification sync per app") {
+                    Button("Manage…") { showNotifApps = true }
+                        .controlSize(.small)
+                }
+                .sheet(isPresented: _showNotifApps.projectedValue) {
+                    NotificationAppsView()
+                        .environmentObject(daemon)
+                }
+                Text("Turn individual apps off: muted apps raise no banner or sound and are hidden from the Notifications lists. Stored in the daemon (`notif-mute.json`), shared with the control socket.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
