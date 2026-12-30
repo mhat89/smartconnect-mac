@@ -4685,7 +4685,7 @@ struct MenuContent: View {
                         if displayRunning { displayMode = "extend" }
                     }
                 }
-                .help("Extend display: capture a second Mac display on the phone (needs a second display attached)")
+                .help("Extend display: a virtual display at the phone's size becomes this Mac's second screen, shown on the phone")
                 Color.clear.frame(maxWidth: .infinity)
             }
             .onAppear {
@@ -9302,7 +9302,7 @@ struct PhoneView: View {
                               systemImage: "display.2")
                     }
                     .disabled(daemon.status?.connected != true)
-                    .help("Capture a second Mac display on the phone (needs a second display attached)")
+                    .help("Create a virtual display at the phone's size as this Mac's second screen, shown on the phone")
                     .onAppear {
                         Task {
                             let st = await daemon.displayStatus()
@@ -12662,7 +12662,7 @@ struct SettingsView: View {
                     Text("Extend display").tag("extend")
                 }
                 .pickerStyle(.segmented)
-                Text("2nd display (the panel's Main/Extend buttons toggle it directly): Main display shows this Mac's main screen on the phone; Extend display captures a second Mac display — it needs one attached (or a virtual-display driver) on this Mac. Tapping or dragging on the phone controls this Mac (tap = click, hold = right-click, two fingers = scroll; needs Accessibility permission, as for Cross Control).")
+                Text("2nd display (the panel's Main/Extend buttons toggle it directly): Main display shows this Mac's main screen on the phone; Extend display creates a virtual display at the phone's size as this Mac's second screen (like an HDMI dummy plug; falls back to a second attached display, then the main one) and shows it on the phone — drag windows there and they appear on the phone. Tapping or dragging on the phone controls this Mac (tap = click, hold = right-click, two fingers = scroll; needs Accessibility permission, as for Cross Control).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Divider()

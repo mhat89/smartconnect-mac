@@ -132,7 +132,8 @@ impl Helpers {
         if self.display_pid_alive() || lock_held(&display_lock_path()) {
             return serde_json::json!({ "ok": true, "running": true, "mode": self.display_mode.lock().unwrap().clone(), "message": "already running" });
         }
-        // Extend captures the second physical display; mirror the first.
+        // Extend defaults to display index 1 (the helper replaces it with its own
+        // virtual display when it can); mirror uses the first display.
         let display_index = if mode == "extend" { "1" } else { "0" };
         match self.spawn(DISPLAY, &["--mode", mode, "--display-index", display_index]) {
             Ok(mut child) => {

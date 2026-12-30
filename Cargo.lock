@@ -2301,6 +2301,7 @@ name = "smartconnect-display"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "cc",
  "clap",
  "gstreamer",
  "gstreamer-sdp",

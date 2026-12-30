@@ -3,7 +3,7 @@
 ## What
 
 The Mac's screen can be shown on the phone in Smart Connect's full-screen display view
-(mirror verified live on 2026-12-30; extend captures a second physical display).
+(mirror + extend verified live on 2026-12-30; extend creates its own virtual display).
 Started from the macOS app's **Main**/**Extend** buttons (menu-bar panel and Phone page,
 mode stored in `phoneDisplayMode`) or from the phone (`cmd 50`); stopped by the same
 buttons or from the phone (`cmd 52`). Touch on the phone injects into the Mac.
@@ -27,6 +27,12 @@ buttons or from the phone (`cmd 52`). Touch on the phone injects into the Mac.
   translates gestures (tap/drag/long-press/scroll), and posts CGEvents into the
   captured display's bounds. Daemon spawns the helper with `--display-index 0|1`
   matching mirror/extend.
+- Extend virtual display: at offer time the helper creates a `CGVirtualDisplay`
+  (`display/src/virtual_display.rs` + `.m`, private CoreGraphics API) at the phone
+  panel's landscape size, waits for its bounds to settle (a fresh one reports 1×1),
+  and captures that display (found by CG display ID) stretched to the same size —
+  the phone fills the screen with no letterbox bars. Released when the session ends.
+  Creation failure falls back to a second physical display, then the main one.
 
 ```mermaid
 sequenceDiagram
@@ -73,6 +79,8 @@ at the first NUL), translated against the captured display's bounds, and posted 
 CGEvents — tap = left click, move past a threshold = left drag, hold ≥ 600 ms =
 right click, two fingers = scroll; mouse/pen/keyboard packets are translated too.
 Verified live on a real phone (671 touch packets → 650 actions in one session).
-Still logged-only: rotation (`cmd 7`) and resolution picks (`cmd 70`); no PC audio
-is sent (`setAudio:false`); extend is untested without a second display.
+Resolution picks (`cmd 70`) and landscape rotation resize the stream in place;
+portrait rotation keeps the landscape stream (letterboxed by the phone — start
+Extend while holding the phone landscape so its view is created landscape); no PC
+audio is sent (`setAudio:false`).
 Protocol details: `docs/protocol/phone-as-display.md`.

@@ -658,10 +658,13 @@ and the phone connected.
 **macOS:** the menu-bar panel's **Main** and **Extend** buttons (and the Phone page's
 **Main display** / **Extend display** buttons) start or stop the session in that mode;
 **Settings → Share Hub → Phone display mode** stores the default. Main display shows this
-Mac's main screen; Extend captures a second Mac display (it needs one attached). Touch on
+Mac's main screen; Extend creates a virtual display at the phone panel's size as this
+Mac's second screen (like an HDMI dummy plug — no second monitor needed; window drags onto
+it appear on the phone). Touch on
 the phone controls this Mac — tap = click, drag = drag, hold = right-click, two fingers =
 scroll (needs Accessibility permission for SmartConnect, as for Cross Control). Main
-display and touch are verified live. The phone must be unlocked when a session starts (a
+display, Extend (full-screen at panel size), and touch are verified live. Hold the phone
+landscape when starting Extend so its display view is created landscape. The phone must be unlocked when a session starts (a
 locked phone answers `cmd 68` and refuses). Starting from the phone's display tile works too:
 the daemon launches the same helper.
 

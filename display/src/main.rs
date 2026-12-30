@@ -8,12 +8,15 @@
 //! Protocol: `docs/protocol/phone-as-display.md` (OBSERVED there).
 //!
 //! Modes: `--mode mirror` captures a physical display (default: the main one,
-//! `--display-index 0`); `--mode extend` captures the *second* physical display
-//! (`--display-index 1`) — macOS has no switchable virtual output like Linux vkms,
-//! so extend needs real second hardware for now. Touch packets from the phone are
+//! `--display-index 0`); `--mode extend` creates a `CGVirtualDisplay`
+//! (`virtual_display.rs`) at the phone panel size so macOS extends the desktop
+//! onto this session like an HDMI dummy plug (falling back to a second physical
+//! display, then the main one). Touch packets from the phone are
 //! translated and injected into this Mac as synthetic events (CGEvent; needs
-//! Accessibility permission for the app); rotation (`cmd 7`), resolution picks
-//! (`cmd 70`) and audio are logged only.
+//! Accessibility permission for the app). Extend streams at the phone panel's
+//! landscape size (stretched to fill, no letterbox bars) and follows resolution
+//! picks (`cmd 70`) / landscape rotation by resizing in place; portrait rotation
+//! and audio are not followed.
 //!
 //! Single instance via the lock file in the runtime dir (same convention as the
 //! webcam helper). Started by the daemon (phone `cmd 50`, or the app's Display
@@ -37,7 +40,9 @@ use serde_json::{Value, json};
 use smartconnect_files::platform;
 
 mod input;
+mod virtual_display;
 use input::InputState;
+use virtual_display::VirtualDisplay;
 
 const SERVICE_DISPLAY: i64 = 202;
 const CMD_START: i64 = 0;
@@ -274,6 +279,10 @@ struct Session {
     session_id: i64,
     st: Mutex<IceState>,
     input: Arc<Mutex<InputState>>,
+    /// The raw-video capsfilter before the encoder; resizing rewrites its caps
+    /// (the phone refits its view to the new frame size without renegotiation).
+    size_filter: gst::Element,
+    fps: u32,
 }
 
 /// Feeds every SCTP message that webrtcbin's `sctpdec` receives (one src pad
@@ -334,7 +343,10 @@ impl Session {
         src.set_property("device-index", display_index as i32);
         let conv = gst::ElementFactory::make("videoconvert").build()?;
         let scale = gst::ElementFactory::make("videoscale").build()?;
-        scale.set_property("add-borders", true);
+        // Mirror keeps the captured aspect (borders when it differs). Extend
+        // streams at the phone panel's own aspect and stretches to fill it:
+        // padding there is what produced the big black bars on the phone.
+        scale.set_property("add-borders", mode != "extend");
         let rate = gst::ElementFactory::make("videorate").build()?;
         let caps = gst::Caps::builder("video/x-raw")
             .field("format", "I420")
@@ -420,6 +432,8 @@ impl Session {
             session_id,
             st: Mutex::new(IceState::default()),
             input,
+            size_filter: capsfilter.clone(),
+            fps,
         });
 
         // ICE candidates trickle out once the answer is sent; before that, queue them.
@@ -559,6 +573,23 @@ impl Session {
         self.webrtc.emit_by_name::<()>("add-ice-candidate", &[&label, &candidate]);
     }
 
+    /// Resize the encoded stream in place (phone `cmd 70` pick, or back to the
+    /// panel-native size on landscape rotation in extend mode).
+    fn resize(&self, width: u32, height: u32) {
+        let (width, height) = (width & !1, height & !1);
+        if width < 16 || height < 16 {
+            return;
+        }
+        let caps = gst::Caps::builder("video/x-raw")
+            .field("format", "I420")
+            .field("width", width as i32)
+            .field("height", height as i32)
+            .field("framerate", gst::Fraction::new(self.fps as i32, 1))
+            .build();
+        self.size_filter.set_property("caps", caps);
+        println!("display: stream resized to {width}x{height}");
+    }
+
     fn close(&self) {
         let _ = self.pipeline.set_state(gst::State::Null);
     }
@@ -592,17 +623,42 @@ struct OfferSize {
     fps: u32,
 }
 
-fn offer_size(inner: &Value, max_w: u32, max_h: u32) -> OfferSize {
-    let res: Value = inner
+/// The offer's `resolution` object (`width`/`height` are the phone panel in
+/// portrait; `widthReq`/`heightReq` its recommended landscape stream).
+fn offer_resolution(inner: &Value) -> Value {
+    inner
         .get("resolution")
         .and_then(Value::as_str)
         .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or(Value::Null);
+        .unwrap_or(Value::Null)
+}
+
+/// Phone panel size in landscape (the longer side as width), even dimensions.
+fn panel_landscape(inner: &Value) -> Option<(u32, u32)> {
+    let res = offer_resolution(inner);
+    let w = res.get("width").and_then(Value::as_u64)? as u32;
+    let h = res.get("height").and_then(Value::as_u64)? as u32;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some(((w.max(h)) & !1, (w.min(h)) & !1))
+}
+
+fn offer_size(inner: &Value, mode: &str, max_w: u32, max_h: u32) -> OfferSize {
+    let res = offer_resolution(inner);
     let pick = |key: &str, fallback: u32| res.get(key).and_then(Value::as_u64).map_or(fallback, |v| v as u32);
+    let fps = pick("fps", 30).min(60).max(10);
+    // Extend streams at the phone panel's own landscape size so it fills the
+    // phone screen (the 1920x1080 request pillarboxes on a wider panel).
+    if mode == "extend"
+        && let Some((w, h)) = panel_landscape(inner)
+    {
+        return OfferSize { width: w, height: h, fps };
+    }
     OfferSize {
         width: pick("widthReq", 1920).min(max_w).max(16),
         height: pick("heightReq", 1080).min(max_h).max(16),
-        fps: pick("fps", 30).min(60).max(10),
+        fps,
     }
 }
 
@@ -614,7 +670,19 @@ fn main() -> Result<()> {
         bail!("--mode must be mirror or extend, got {:?}", cli.mode);
     }
     // Extend defaults to the second display; an explicit --display-index wins.
-    let display_index = if cli.mode == "extend" && cli.display_index == 0 { 1 } else { cli.display_index };
+    // At offer time an extend session first tries to create its own virtual
+    // display at the panel size (see virtual_display.rs); this fallback index
+    // (existing second display, else main) is used when that is not possible.
+    let requested_index = if cli.mode == "extend" && cli.display_index == 0 { 1 } else { cli.display_index };
+    let fallback_index = if requested_index > 0 && input::display_count() <= requested_index {
+        eprintln!(
+            "display: no display at index {requested_index} ({} active) — extend will try a virtual display, else capture the main display",
+            input::display_count()
+        );
+        0
+    } else {
+        requested_index
+    };
     // SAFETY: signal handlers only flip an atomic flag.
     unsafe {
         libc::signal(libc::SIGINT, on_signal as *const () as usize as libc::sighandler_t);
@@ -663,6 +731,9 @@ fn main() -> Result<()> {
     let mut session: Option<Arc<Session>> = None;
     let mut remote_candidates: Vec<(u32, String)> = Vec::new();
     let mut answered_at: Option<Instant> = None;
+    let mut panel_size: Option<(u32, u32)> = None;
+    // The virtual display created for this extend session (released on exit).
+    let mut _virtual_display: Option<VirtualDisplay> = None;
     // NOTE: cmd 0 is sent exactly once (plus on a phone reconnect request). A
     // periodic resend was tried and the phone answered the second one with
     // cmd 66 "pc ss is already started" while the first was still connecting,
@@ -687,9 +758,48 @@ fn main() -> Result<()> {
                         eprintln!("display: offer without sdpOffer");
                         continue;
                     };
-                    let size = offer_size(&f.inner, cli.max_width, cli.max_height);
+                    panel_size = panel_landscape(&f.inner);
+                    let size = offer_size(&f.inner, &cli.mode, cli.max_width, cli.max_height);
                     println!("display: phone offer {}x{}@{} — building capture pipeline", size.width, size.height, size.fps);
-                    match Session::build(&sig, &tx, &cli.mode, display_index, size.width, size.height, size.fps, session_id, offer_sdp) {
+                    // Extend: create our own virtual display at the panel size so
+                    // macOS extends the desktop onto the phone like an HDMI dummy
+                    // plug. Capture that display (found by its CG display ID).
+                    let mut effective_index = fallback_index;
+                    if cli.mode == "extend" {
+                        match VirtualDisplay::create(size.width, size.height, size.fps) {
+                            Some(vd) => {
+                                let id = vd.display_id();
+                                // A fresh virtual display reports 1x1 bounds until
+                                // its mode settles; capturing/aiming touch at it in
+                                // that state yields a blank stream. Wait for the
+                                // requested bounds (and a stable index) first.
+                                let mut idx = None;
+                                for _ in 0..50 {
+                                    let settled = input::display_bounds_for_id(id)
+                                        .is_some_and(|r| r.w == size.width as f64 && r.h == size.height as f64);
+                                    if settled {
+                                        idx = input::display_index_for_id(id);
+                                        break;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(100));
+                                }
+                                if idx.is_none() {
+                                    eprintln!(
+                                        "display: virtual display id={id} bounds not settled (last {:?}); using whatever index it has",
+                                        input::display_bounds_for_id(id)
+                                    );
+                                    idx = input::display_index_for_id(id);
+                                }
+                                println!("display: virtual display id={id} capture index={idx:?} ({}x{})", size.width, size.height);
+                                effective_index = idx.unwrap_or(fallback_index);
+                                _virtual_display = Some(vd);
+                            }
+                            None => {
+                                eprintln!("display: virtual display creation failed — capturing display {fallback_index}");
+                            }
+                        }
+                    }
+                    match Session::build(&sig, &tx, &cli.mode, effective_index, size.width, size.height, size.fps, session_id, offer_sdp) {
                         Ok(s) => {
                             if let Err(e) = s.answer(&sig, offer_sdp) {
                                 eprintln!("display: answer failed: {e:#}");
@@ -722,7 +832,17 @@ fn main() -> Result<()> {
                 }
                 CMD_ORIENTATION => {
                     let o = f.inner.get("setOrientation").and_then(Value::as_i64).unwrap_or(0);
-                    println!("display: phone orientation {o} (1=landscape, 2=portrait) — stream size unchanged in this build");
+                    println!("display: phone orientation {o} (1=landscape, 2=portrait)");
+                    // Extend follows the phone in landscape: back to the panel-native
+                    // size (the captured desktop is stretched to fill, no borders).
+                    // Portrait keeps the landscape stream (letterboxed by the phone);
+                    // rotating the physical display's contents is not done here.
+                    if cli.mode == "extend"
+                        && o == 1
+                        && let (Some(s), Some((w, h))) = (&session, panel_size)
+                    {
+                        s.resize(w, h);
+                    }
                 }
                 CMD_AUDIO_TOGGLED => {
                     println!("display: phone audio switch {:?} — this build sends no audio; answering setAudio=false", f.inner.get("setAudio"));
@@ -730,7 +850,14 @@ fn main() -> Result<()> {
                 }
                 CMD_OSK => println!("display: phone keyboard button {:?}", f.inner.get("setOSK")),
                 CMD_RESOLUTION_PICK => {
-                    println!("display: phone picked resolution {:?} — resize lands with the next session in this build", f.inner);
+                    let w = f.inner.get("setWidth").and_then(Value::as_u64).unwrap_or(0) as u32;
+                    let h = f.inner.get("setHeight").and_then(Value::as_u64).unwrap_or(0) as u32;
+                    println!("display: phone picked resolution {w}x{h}");
+                    if w > 0 && h > 0
+                        && let Some(s) = &session
+                    {
+                        s.resize(w, h);
+                    }
                 }
                 CMD_PHONE_STOPPED => {
                     println!("display: phone stopped the session {:?}", f.inner.get("stopFrom"));

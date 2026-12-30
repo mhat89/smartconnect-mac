@@ -101,6 +101,43 @@ pub fn trusted() -> bool {
     unsafe { AXIsProcessTrusted() }
 }
 
+/// Number of active displays (the capture-screen indexes run 0..count).
+pub fn display_count() -> u32 {
+    unsafe {
+        let mut count: u32 = 0;
+        CGGetActiveDisplayList(0, ptr::null_mut(), &mut count);
+        count
+    }
+}
+
+/// Bounds of the display with this CG display ID, if currently active.
+pub fn display_bounds_for_id(id: u32) -> Option<Rect> {
+    unsafe {
+        let mut displays = [0u32; 16];
+        let mut count: u32 = 0;
+        if CGGetActiveDisplayList(16, displays.as_mut_ptr(), &mut count) != 0 {
+            return None;
+        }
+        if !displays[..count as usize].contains(&id) {
+            return None;
+        }
+        let b = CGDisplayBounds(id);
+        Some(Rect { x: b.origin.x, y: b.origin.y, w: b.size.width, h: b.size.height })
+    }
+}
+
+/// Index of the display with this CG display ID, if currently active.
+pub fn display_index_for_id(id: u32) -> Option<u32> {
+    unsafe {
+        let mut displays = [0u32; 16];
+        let mut count: u32 = 0;
+        if CGGetActiveDisplayList(16, displays.as_mut_ptr(), &mut count) != 0 {
+            return None;
+        }
+        displays[..count as usize].iter().position(|d| *d == id).map(|i| i as u32)
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Packet decoding
 

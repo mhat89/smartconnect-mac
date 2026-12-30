@@ -13,7 +13,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The READM
 - macOS: this Mac's screen on the phone as a second display (svc 202): the panel's
   **Main**/**Extend** buttons and the Phone page's **Main display**/**Extend display**
   buttons start the bundled `smartconnect-display` helper (AVFoundation capture →
-  H.264 → WebRTC answerer; Extend captures a second attached Mac display). A start
+  H.264 → WebRTC answerer; Extend creates a virtual display at the phone panel's
+  size (`CGVirtualDisplay`, like an HDMI dummy plug) as this Mac's second screen).
   requested on the phone (`cmd 50`) launches it via the daemon too. Main display and
   touch injection (tap on the phone clicks/drags/scrolls on this Mac, via raw SCTP
   tap + CGEvents) are verified live on a real phone.
