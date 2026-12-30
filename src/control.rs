@@ -284,6 +284,14 @@ fn json_command(daemon: std::sync::Arc<Daemon>, v: &serde_json::Value) -> String
             daemon.clipboard.send_local_text(text.to_owned());
             json!({ "ok": true, "message": "sent to the phone clipboard" }).to_string()
         }
+        // Phone-as-display (svc 202): start/stop/query the display sender helper.
+        "display_start" => {
+            let mode = s("mode");
+            let mode = if mode == "extend" { "extend" } else { "mirror" };
+            daemon.helpers.start_display(mode).to_string()
+        }
+        "display_stop" => daemon.helpers.stop_display().to_string(),
+        "display_status" => daemon.helpers.display_status().to_string(),
         // Share Hub pending list (phone→Mac offers awaiting the user's download choice)
         // plus the phone's staged Share Hub list (svc 168 cmd 2001/2002 sync).
         "sharehub_list" => {

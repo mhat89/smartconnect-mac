@@ -155,7 +155,7 @@ fi
 
 build_arch() {
     local arch="$1"
-    local triple app_dir app appex webcam_bin speaker_bin brew_prefix
+    local triple app_dir app appex webcam_bin speaker_bin display_bin brew_prefix
     triple="$(rust_target_for "$arch")"
     app_dir="$BUILD_DIR/$arch"
     app="$app_dir/$APP_NAME.app"
@@ -186,6 +186,24 @@ build_arch() {
         echo "==> skipping smartconnect-webcam for $arch: GStreamer runtime is installed, but the devel package (headers/pkgconfig) is missing (install gstreamer-1.0-devel-*.pkg)"
     else
         echo "==> skipping smartconnect-webcam for $arch: GStreamer not found (install gstreamer-1.0-devel-*.pkg or brew install gstreamer libnice-gstreamer)"
+    fi
+
+    # Phone-as-display sender (svc 202): same GStreamer gate as the webcam helper.
+    display_bin=0
+    if [ "$WEBCAM" = 1 ]; then
+        echo "==> building smartconnect-display for $arch ($triple)"
+        if [ -n "$GST_FW_RPATH" ]; then
+            if RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-Wl,-rpath,$GST_FW_RPATH" \
+                cargo build --release --target "$triple" -p smartconnect-display; then
+                display_bin=1
+            else
+                echo "warning: smartconnect-display skipped for $arch (GStreamer libraries for that architecture not available?)" >&2
+            fi
+        elif cargo build --release --target "$triple" -p smartconnect-display; then
+            display_bin=1
+        else
+            echo "warning: smartconnect-display skipped for $arch (GStreamer libraries for that architecture not available?)" >&2
+        fi
     fi
 
     # Phone-audio A2DP sink (vendored mini-speakers, MIT): built only when this arch's
@@ -243,6 +261,9 @@ build_arch() {
     if [ "$webcam_bin" = 1 ]; then
         cp "target/$triple/release/smartconnect-webcam" "$app/Contents/MacOS/smartconnect-webcam"
     fi
+    if [ "$display_bin" = 1 ]; then
+        cp "target/$triple/release/smartconnect-display" "$app/Contents/MacOS/smartconnect-display"
+    fi
     if [ "$speaker_bin" = 1 ]; then
         cp "$app_dir/bt_a2dp_sink" "$app/Contents/MacOS/bt_a2dp_sink"
     fi
@@ -270,6 +291,9 @@ build_arch() {
     codesign --force --sign - --identifier "$BUNDLE_ID.files" "$app/Contents/MacOS/smartconnect-files"
     if [ "$webcam_bin" = 1 ]; then
         codesign --force --sign - --identifier "$BUNDLE_ID.webcam" "$app/Contents/MacOS/smartconnect-webcam"
+    fi
+    if [ "$display_bin" = 1 ]; then
+        codesign --force --sign - --identifier "$BUNDLE_ID.display" "$app/Contents/MacOS/smartconnect-display"
     fi
     if [ "$speaker_bin" = 1 ]; then
         codesign --force --sign - --identifier "$BUNDLE_ID.speaker" "$app/Contents/MacOS/bt_a2dp_sink"

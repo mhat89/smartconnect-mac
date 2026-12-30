@@ -1,0 +1,16 @@
+[package]
+name = "smartconnect-display"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Use the phone as a display for this Mac (Smart Connect svc 202: capture the Mac screen, send H.264 over WebRTC to the phone)"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.6.7", features = ["derive"] }
+gst = { package = "gstreamer", version = "0.24" }
+gst-sdp = { package = "gstreamer-sdp", version = "0.24" }
+gst-webrtc = { package = "gstreamer-webrtc", version = "0.24", features = ["v1_18"] }
+libc = "0.2"
+serde_json = "1"
+smartconnect-files = { path = "../files" }

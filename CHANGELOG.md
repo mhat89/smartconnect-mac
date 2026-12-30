@@ -10,6 +10,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The READM
 
 ### Added
 
+- macOS: this Mac's screen on the phone as a second display (svc 202): the panel's
+  **Display** button / Phone page **2nd display** button starts the bundled
+  `smartconnect-display` helper (AVFoundation capture → H.264 → WebRTC answerer),
+  with a Mirror/Extend picker in Settings → Share Hub (Extend needs a second
+  attached Mac display). A start requested on the phone (`cmd 50`) launches it via
+  the daemon too. Mirror is verified live on a real phone; touch input from the
+  phone is not injected yet.
 - macOS: the Share Hub panel gains a **Clipboard** tab (Windows-style): texts copied on
   the phone collect in a history list — click one to put it on this Mac's clipboard,
   ready to paste anywhere. Dragging text onto the panel sends it to the phone's

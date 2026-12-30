@@ -75,6 +75,8 @@ pub struct Daemon {
     pub files: std::sync::Arc<crate::files_mount::FilesMount>,
     /// Supervises `smartconnect-files serve` (this PC's folder exported to the phone).
     pub files_serve: std::sync::Arc<crate::files_serve::FilesServe>,
+    /// Platform helper supervision (webcam/display answer tasks; see helpers.rs).
+    pub helpers: std::sync::Arc<crate::helpers::Helpers>,
     receive_dir: Mutex<PathBuf>,
     receive_dir_config: PathBuf,
     /// Do Not Disturb: phone notifications are stopped at the phone (svc 25 `cmd 6`).
@@ -155,6 +157,7 @@ impl Daemon {
             gallery: crate::gallery::GalleryHub::default(),
             files: std::sync::Arc::new(crate::files_mount::FilesMount::default()),
             files_serve: std::sync::Arc::new(crate::files_serve::FilesServe::default()),
+            helpers: std::sync::Arc::new(crate::helpers::Helpers::default()),
             receive_dir: Mutex::new(receive_dir),
             receive_dir_config,
             dnd: AtomicBool::new(dnd),

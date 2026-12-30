@@ -1,0 +1,67 @@
+# Phone as a display on macOS (service 202)
+
+## What
+
+The Mac's screen can be shown on the phone in Smart Connect's full-screen display view
+(mirror verified live on 2026-12-30; extend captures a second physical display).
+Started from the macOS app's **Display** toggle (menu-bar panel and Phone page) or
+from the phone (`cmd 50`); stopped by the same toggle or from the phone (`cmd 52`).
+
+## How
+
+- New `display/` crate (`smartconnect-display`): AVFoundation screen capture →
+  H.264 (`x264enc`, constrained-baseline) → `rtph264pay` → `webrtcbin` answerer.
+  The phone stays the WebRTC offerer (receive-only A/V + `touchDataChannel`).
+- Signalling rides the daemon control socket like the other helpers: `watch` 202 in,
+  one fresh one-shot connection per `send` out (see the watch-connection gotcha below).
+- Daemon wiring: `Helpers::start_display/stop_display/display_status` in
+  `src/helpers_macos.rs` (Linux twin kept in parity), `display_start/stop/status`
+  control commands in `src/control.rs`, `answer_display` spawns the helper on the
+  phone's `cmd 50`. The single-instance flock lives in the runtime dir.
+- App: Display quick action + Phone-page button toggling via `DaemonClient`
+  (`toggleDisplay()`), Mirror/Extend picker in Settings (`phoneDisplayMode`).
+  `macapp/build.sh` builds/bundles the helper behind the same GStreamer gate as the webcam.
+
+```mermaid
+sequenceDiagram
+    participant App
+    participant D as smartconnectd
+    participant H as smartconnect-display
+    participant P as Phone
+    App->>D: display_start {mode}
+    D->>H: spawn --mode mirror
+    H->>P: svc 202 cmd 0 (shareType, sessionId)
+    P->>H: cmd 5 offer + cmd 7 orientation
+    H->>P: cmd 1 answer + cmd 2 candidates
+    P-->>H: H.264/SRTP session, touch data channel
+```
+
+## Why / gotchas found live
+
+- **Sends must not use the `watch` connection.** The daemon's watch handler streams
+  frames and never reads further commands from that socket, so the first version's
+  `cmd 0` was silently dropped (only the fresh-connection `cmd 26` stop ever arrived).
+- **`cmd 0` is sent once.** Repeating it while the phone is still connecting gets
+  `cmd 66 "pc ss is already started"`. A locked phone answers
+  `cmd 68 "device lock rejected"` — the phone must be unlocked for a start.
+- **Capture is a mode, not a device.** `avfvideosrc capture-screen=true` +
+  `device-index=N`; a DeviceMonitor search for "Capture screen N" finds nothing.
+  Extend therefore needs a real second display on this Mac (no vkms equivalent).
+- **webrtcbin ordering:** pipeline to READY before `set-remote-description`
+  (NULL answers "webrtcbin is closed"), PLAYING only after the answer; request the
+  send pad *unnamed* with H.264 RTP caps and pin its transceiver to sendonly with
+  those codec preferences (an explicit `sink_0` name locked the transceiver to
+  m-line 0, the phone's audio section).
+- Only the phone's chosen H.264 payload type (constrained-baseline,
+  packetization-mode 1) is kept in the trimmed offer; the answer goes back as a
+  nested JSON string `{"type":"answer","sdp":…}`.
+- Screen Recording permission applies to the app/helper identity: capture from the
+  bundled helper was verified working; if it ever returns black frames, grant
+  SmartConnect under System Settings → Privacy & Security → Screen Recording.
+
+## Not yet
+
+Touch/keyboard input from the phone is parsed and counted but not injected (needs
+CGEvent posting); rotation (`cmd 7`) and resolution picks (`cmd 70`) are logged
+only; no PC audio is sent (`setAudio:false`); extend is untested without a second
+display. Protocol details: `docs/protocol/phone-as-display.md`.

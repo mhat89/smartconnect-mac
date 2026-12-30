@@ -655,6 +655,13 @@ rotation · 🟡 audio · 🟡 started from the phone
 phone, and turns your touches on the phone into pointer input on the PC. The daemon must be running
 and the phone connected.
 
+**macOS:** the menu-bar panel's **Display** button (and the Phone page's **2nd display** button)
+toggles the session; **Settings → Share Hub → Phone display mode** picks Mirror (this Mac's main
+screen) or Extend (a second Mac display — it needs one attached). Mirror is verified live; touch
+input from the phone is not injected yet. The phone must be unlocked when a session starts (a
+locked phone answers `cmd 68` and refuses). Starting from the phone's display tile works too:
+the daemon launches the same helper.
+
 - **Extend** (✅): the phone becomes a second monitor. The helper switches on a spare output (by
   default the first `Virtual-*` connector from
   [vkms](installation.md#vkms-for-extending-the-desktop-onto-the-phone)) at the stream size and

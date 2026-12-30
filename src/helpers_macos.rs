@@ -37,6 +37,11 @@ use crate::server::Daemon;
 use crate::webcam;
 
 pub const WEBCAM: &str = "smartconnect-webcam";
+pub const DISPLAY: &str = "smartconnect-display";
+/// Service 202 ("R4SS" PC screen on the phone; see docs/protocol/phone-as-display.md).
+pub const SERVICE_DISPLAY: i64 = 202;
+/// A display helper that exits unsuccessfully this soon never got the phone going.
+const DISPLAY_EARLY_EXIT: Duration = Duration::from_secs(5);
 
 /// PIDs of the children we started, signalled on daemon shutdown.
 #[derive(Default)]
@@ -44,6 +49,9 @@ pub struct Helpers {
     pids: Mutex<Vec<u32>>,
     /// Kept so `shutdown` can stop the phone-storage supervisor started in `start`.
     daemon: Mutex<Option<Arc<Daemon>>>,
+    /// PID of the display helper we started (also in `pids` for shutdown signalling).
+    display_pid: Mutex<Option<u32>>,
+    display_mode: Mutex<Option<String>>,
 }
 
 impl Helpers {
@@ -58,6 +66,7 @@ impl Helpers {
         }
         info!("helpers: macOS backend (webcam helper on demand; streams are hosted by the app)");
         tokio::spawn(self.clone().answer_webcam(daemon.clone()));
+        tokio::spawn(self.clone().answer_display(daemon.clone()));
         // Cross Control is answered by the app process itself (its CGEventTap runs
         // under SmartConnect.app's identity, whose Accessibility grant applies);
         // the daemon only forwards svc 26 via the control socket watch.
@@ -116,6 +125,85 @@ impl Helpers {
         }
     }
 
+    /// Start the display sender (`smartconnect-display --mode <mode>`) unless one
+    /// we started (or any lock holder) is already running. Returns status JSON.
+    pub fn start_display(self: &Arc<Self>, mode: &str) -> serde_json::Value {
+        if mode != "mirror" && mode != "extend" {
+            return serde_json::json!({ "ok": false, "message": format!("display mode must be mirror or extend, got {mode:?}"), "running": false });
+        }
+        if self.display_pid_alive() || lock_held(&display_lock_path()) {
+            return serde_json::json!({ "ok": true, "running": true, "mode": self.display_mode.lock().unwrap().clone(), "message": "already running" });
+        }
+        match self.spawn(DISPLAY, &["--mode", mode]) {
+            Ok(mut child) => {
+                let pid = child.id();
+                *self.display_pid.lock().unwrap() = pid;
+                *self.display_mode.lock().unwrap() = Some(mode.to_owned());
+                let me = self.clone();
+                tokio::spawn(async move {
+                    let _ = child.wait().await;
+                    me.forget(pid);
+                    let mut slot = me.display_pid.lock().unwrap();
+                    if *slot == pid {
+                        *slot = None;
+                    }
+                });
+                serde_json::json!({ "ok": true, "running": true, "mode": mode, "pid": pid })
+            }
+            Err(e) => serde_json::json!({ "ok": false, "running": false, "message": format!("can't start {DISPLAY}: {e}") }),
+        }
+    }
+
+    fn display_pid_alive(&self) -> bool {
+        self.display_pid.lock().unwrap().is_some_and(alive)
+    }
+
+    pub fn stop_display(&self) -> serde_json::Value {
+        if let Some(pid) = self.display_pid.lock().unwrap().take() {
+            signal(pid, libc::SIGTERM);
+        }
+        *self.display_mode.lock().unwrap() = None;
+        serde_json::json!({ "ok": true, "running": false })
+    }
+
+    pub fn display_status(&self) -> serde_json::Value {
+        serde_json::json!({
+            "ok": true,
+            "running": self.display_pid_alive() || lock_held(&display_lock_path()),
+            "mode": self.display_mode.lock().unwrap().clone(),
+            "available": binary(DISPLAY).exists() || std::path::Path::new(DISPLAY).exists(),
+        })
+    }
+
+    /// Phone svc 202 cmd 50 (user started "PC screen on this phone" on the phone):
+    /// make sure a display sender answers, in the mode the phone asked for.
+    async fn answer_display(self: Arc<Self>, daemon: Arc<Daemon>) {
+        let mut frames = daemon.from_phone.subscribe();
+        loop {
+            let data: Value = match frames.recv().await {
+                Ok((SERVICE_DISPLAY, d)) => d,
+                Ok(_) | Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => return,
+            };
+            let Some(share) = display_request(&data) else { continue };
+            if self.display_pid_alive() {
+                continue; // ours is up (maybe still connecting); it answers the phone itself
+            }
+            if lock_held(&display_lock_path()) {
+                info!("helpers: the phone asks for this PC's screen; the running display session answers");
+                continue;
+            }
+            let mode = share.unwrap_or("mirror");
+            match self.start_display(mode) {
+                v if v.get("ok").and_then(Value::as_bool) == Some(true) => {}
+                _ => {
+                    warn!("helpers: can't start {DISPLAY} for the phone's request; telling the phone to stop waiting");
+                    let _ = daemon.to_phone.send((SERVICE_DISPLAY, display_stop_msg(&data)));
+                }
+            }
+        }
+    }
+
     /// Phone svc 3 cmd 0 `{isReply:0}` (user tapped Webcam): make sure a webcam helper answers.
     async fn answer_webcam(self: Arc<Self>, daemon: Arc<Daemon>) {
         let mut frames = daemon.from_phone.subscribe();
@@ -149,6 +237,38 @@ impl Helpers {
             }
         }
     }
+}
+
+/// Svc 202 cmd 50 from the phone: `Some(shareType)` (`"extend"`/`"mirror"`, or `None`
+/// when it names neither, which leaves the mode to the sender's default); the outer
+/// `None` means "not a start request". Inner `data` may be a JSON string or object.
+pub fn display_request(data: &Value) -> Option<Option<&'static str>> {
+    let int = |v: Option<&Value>| v.and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
+    if int(data.get("cmd")) != Some(50) {
+        return None;
+    }
+    let inner = match data.get("data") {
+        Some(Value::String(s)) => serde_json::from_str(s).unwrap_or(Value::Null),
+        Some(v) => v.clone(),
+        None => Value::Null,
+    };
+    Some(match inner.get("shareType").and_then(Value::as_str) {
+        Some("extend") => Some("extend"),
+        Some("mirror") => Some("mirror"),
+        _ => None,
+    })
+}
+
+/// The stop frame that cancels a phone start request we cannot serve (cmd 26,
+/// echoing the request's outer sessionId), as sent by the Linux peer.
+fn display_stop_msg(request: &Value) -> Value {
+    let sid = request.get("sessionId").and_then(Value::as_i64).unwrap_or(0);
+    serde_json::json!({ "ver": "1", "cmd": 26, "data": {}, "sessionId": sid })
+}
+
+/// The display helper's lock (same runtime dir as the daemon's sockets).
+pub fn display_lock_path() -> PathBuf {
+    crate::platform::runtime_dir().join("smartconnect-display.lock")
 }
 
 /// The helper's single-instance lock; it lives in the same runtime directory as the daemon's.

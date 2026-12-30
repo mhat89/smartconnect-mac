@@ -254,7 +254,7 @@ async fn main() -> Result<()> {
     }
 
     // Stream host + cross control client, so phone-initiated requests always get an answer.
-    let helpers = Arc::new(smartconnect::helpers::Helpers::default());
+    let helpers = daemon.helpers.clone();
     helpers.start(daemon.clone());
 
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;

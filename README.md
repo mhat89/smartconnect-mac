@@ -174,7 +174,7 @@ of the phone app may behave differently. See [known limitations](#known-limitati
 | Cross Control (mouse/keyboard sharing) | ✅ | Push the mouse past the right screen edge to control the phone; push back (or Ctrl+Alt+Esc) to return. Toggle it from the Phone page (or the phone's Cross Control tile). Needs Accessibility permission for SmartConnect (System Settings → Privacy & Security). Verified on a real phone. |
 | Cast to TV | 🟡 | The Phone page's **Cast to TV** button launches the external MirrorCast app (DLNA mirroring to smart TVs; install it separately) — macOS has no Miracast sender API. |
 | Phone media audio to Mac speakers | ✅ | The Phone page's **Phone Audio** button launches the external mini-speakers A2DP sink so media sound plays on this Mac (one-time setup from that project; Smart Connect audio forwarding itself is not yet reverse-engineered). Verified with a Motorola phone, including toggle off/on cycles. |
-| Phone as a display | ❌ | Available only in the Linux project. |
+| Phone as a display | 🟡 | The panel's **Display** button (or the phone's tile) mirrors this Mac's screen on the phone (verified live); Extend captures a second attached Mac display. Touch input from the phone is not injected yet, and no PC audio is sent. See [Phone as an external display](docs/usage.md#phone-as-an-external-display). |
 
 </details>
 

@@ -140,6 +140,9 @@ for line in watch:
 | [`gallery_file`](#gallery_file) | JSON | yes (cached full file works offline) | `ok` + `path` + `kind` + `name` + `size` |
 | [`gallery_save`](#gallery_save) | JSON | yes | `ok` + `path` + `name` + `size` |
 | [`gallery_clear`](#gallery_clear) | JSON | no | `ok` + `message` |
+| `display_start` | JSON `{"cmd":"display_start","mode":"mirror"\|"extend"}` | no (the helper waits for the phone) | `ok` + `running` + `mode` (+ `pid` or `message`) |
+| `display_stop` | JSON | no | `ok` + `running:false` |
+| `display_status` | JSON | no | `ok` + `running` + `mode` + `available` |
 
 ---
 

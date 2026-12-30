@@ -2514,6 +2514,42 @@ final class DaemonClient: ObservableObject {
         return await request(line)
     }
 
+    /// Phone-as-display (svc 202): start/stop/query the display sender helper.
+    func displayStart(mode: String) async -> [String: Any] {
+        let obj: [String: Any] = ["cmd": "display_start", "mode": mode]
+        guard let data = try? JSONSerialization.data(withJSONObject: obj),
+              let line = String(data: data, encoding: .utf8) else {
+            return ["ok": false, "message": "could not encode the request"]
+        }
+        return await request(line)
+    }
+
+    func displayStop() async -> [String: Any] {
+        await request("{\"cmd\":\"display_stop\"}")
+    }
+
+    func displayStatus() async -> [String: Any] {
+        await request("{\"cmd\":\"display_status\"}")
+    }
+
+    /// Toggle the phone-as-display session; returns the resulting running state.
+    @discardableResult
+    func toggleDisplay() async -> Bool {
+        let status = await displayStatus()
+        if status["running"] as? Bool == true {
+            _ = await displayStop()
+            return false
+        }
+        let mode = UserDefaults.standard.string(forKey: "phoneDisplayMode") ?? "mirror"
+        let reply = await displayStart(mode: mode)
+        if reply["ok"] as? Bool == true {
+            lastMessage = "Showing this Mac's screen on the phone (\(mode))…"
+        } else {
+            lastMessage = reply["message"] as? String ?? "Couldn't start the phone display."
+        }
+        return reply["running"] as? Bool == true
+    }
+
     /// Start exporting a Mac folder to the phone (smartconnect-files serve supervised
     /// by the daemon; see files_serve.rs in the daemon).
     func serveStart(dir: String, readOnly: Bool) async -> [String: Any] {
@@ -4415,6 +4451,7 @@ struct MenuContent: View {
     fileprivate var _cc: ObservedObject<CrossControlController> = ObservedObject(wrappedValue: CrossControlController.shared)
     private var cc: CrossControlController { _cc.wrappedValue }
     @State private var speakerRunning = false
+    @State private var displayRunning = false
     @State private var filesLive = false
     @State private var filesVolumes: [String] = []
     // The panel hosts the Phone (with the streaming controls), Messages and Notifications
@@ -4622,13 +4659,21 @@ struct MenuContent: View {
                     Task { await mountOrOpenFiles() }
                 }
                 .help(filesLive ? "Open the mounted phone storage in Finder" : "Mount the phone's storage under /Volumes")
-                Color.clear.frame(maxWidth: .infinity)
+                quickAction(icon: displayRunning ? "display.2.fill" : "display.2",
+                            label: "Display", enabled: connected, selected: displayRunning) {
+                    Task { displayRunning = await daemon.toggleDisplay() }
+                }
+                .help("Use the phone as a second display for this Mac (mirror or extend — choose in Settings → Share Hub)")
                 Color.clear.frame(maxWidth: .infinity)
                 Color.clear.frame(maxWidth: .infinity)
             }
             .onAppear {
                 speakerRunning = SpeakerLauncher.isRunning()
-                Task { await refreshFilesStatus() }
+                Task {
+                    await refreshFilesStatus()
+                    let st = await daemon.displayStatus()
+                    displayRunning = st["running"] as? Bool == true
+                }
             }
         }
         .padding(14)
@@ -9136,6 +9181,7 @@ struct PhoneView: View {
     fileprivate var _showPairing: State<Bool> = State(initialValue: false)
     @State private var castRunning = false
     @State private var speakerRunning = false
+    @State private var displayRunning = false
 
     var body: some View {
         ScrollView {
@@ -9210,6 +9256,19 @@ struct PhoneView: View {
                         Label("Mobile desktop", systemImage: "desktopcomputer")
                     }
                     .disabled(daemon.status?.connected != true)
+                    Button {
+                        Task { displayRunning = await daemon.toggleDisplay() }
+                    } label: {
+                        Label(displayRunning ? "Stop 2nd display" : "2nd display", systemImage: "display.2")
+                    }
+                    .disabled(daemon.status?.connected != true)
+                    .help("Use the phone as a second display for this Mac (mirror or extend — choose in Settings → Share Hub)")
+                    .onAppear {
+                        Task {
+                            let st = await daemon.displayStatus()
+                            displayRunning = st["running"] as? Bool == true
+                        }
+                    }
                     // Cast to TV: macOS has no Miracast sender, so this launches the
                     // external MirrorCast app (DLNA) when installed — see CastLauncher.
                     Button {
@@ -12258,6 +12317,15 @@ struct SettingsView: View {
             shareServeStatus = "Not sharing."
         }
     }
+    fileprivate var _phoneDisplayMode: State<String> = State(
+        initialValue: UserDefaults.standard.string(forKey: "phoneDisplayMode") ?? "mirror")
+    private var phoneDisplayMode: String {
+        get { _phoneDisplayMode.wrappedValue }
+        nonmutating set {
+            _phoneDisplayMode.wrappedValue = newValue
+            UserDefaults.standard.set(newValue, forKey: "phoneDisplayMode")
+        }
+    }
     fileprivate var _appearance: State<String> = State(initialValue: AppAppearance.current)
     private var appearance: String {
         get { _appearance.wrappedValue }
@@ -12545,6 +12613,15 @@ struct SettingsView: View {
                 }
                 .disabled(!shareHubEnabled)
                 Text("The pill always sticks to a screen edge (top, left or right — never mid-screen): click it to open the drop area, drag files onto it to send them to your phone, or drag the pill along an edge to reposition it; it snaps flush to the nearest edge when you let go.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Picker("Phone display mode", selection: Binding(
+                    get: { phoneDisplayMode }, set: { phoneDisplayMode = $0 })) {
+                    Text("Mirror").tag("mirror")
+                    Text("Extend").tag("extend")
+                }
+                .pickerStyle(.segmented)
+                Text("2nd display (the Display button toggles it): Mirror shows this Mac's main screen on the phone; Extend captures a second Mac display — it needs one attached (or a virtual-display driver) on this Mac.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Divider()

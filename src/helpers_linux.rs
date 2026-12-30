@@ -51,6 +51,8 @@ const DISPLAY_EARLY_EXIT: Duration = Duration::from_secs(20);
 #[derive(Default)]
 pub struct Helpers {
     pids: Mutex<Vec<u32>>,
+    display_pid: Mutex<Option<u32>>,
+    display_mode: Mutex<Option<String>>,
 }
 
 impl Helpers {
@@ -118,6 +120,52 @@ impl Helpers {
         if let Some(pid) = pid {
             self.pids.lock().unwrap().retain(|&p| p != pid);
         }
+    }
+
+    /// Start the display sender unless one is already running (ours or by hand).
+    /// Returns status JSON for the control socket (`display_start`).
+    pub fn start_display(self: &Arc<Self>, mode: &str) -> serde_json::Value {
+        if mode != "mirror" && mode != "extend" {
+            return serde_json::json!({ "ok": false, "message": format!("display mode must be mirror or extend, got {mode:?}"), "running": false });
+        }
+        if self.display_pid.lock().unwrap().is_some_and(alive) || lock_held(&display_lock_path()) {
+            return serde_json::json!({ "ok": true, "running": true, "mode": self.display_mode.lock().unwrap().clone(), "message": "already running" });
+        }
+        match self.spawn(DISPLAY, &["--mode", mode]) {
+            Ok(mut child) => {
+                let pid = child.id();
+                *self.display_pid.lock().unwrap() = pid;
+                *self.display_mode.lock().unwrap() = Some(mode.to_owned());
+                let me = self.clone();
+                tokio::spawn(async move {
+                    let _ = child.wait().await;
+                    me.forget(pid);
+                    let mut slot = me.display_pid.lock().unwrap();
+                    if *slot == pid {
+                        *slot = None;
+                    }
+                });
+                serde_json::json!({ "ok": true, "running": true, "mode": mode, "pid": pid })
+            }
+            Err(e) => serde_json::json!({ "ok": false, "running": false, "message": format!("can't start {DISPLAY}: {e}") }),
+        }
+    }
+
+    pub fn stop_display(&self) -> serde_json::Value {
+        if let Some(pid) = self.display_pid.lock().unwrap().take() {
+            signal(pid, libc::SIGTERM);
+        }
+        *self.display_mode.lock().unwrap() = None;
+        serde_json::json!({ "ok": true, "running": false })
+    }
+
+    pub fn display_status(&self) -> serde_json::Value {
+        serde_json::json!({
+            "ok": true,
+            "running": self.display_pid.lock().unwrap().is_some_and(alive) || lock_held(&display_lock_path()),
+            "mode": self.display_mode.lock().unwrap().clone(),
+            "available": binary(DISPLAY).exists() || std::path::Path::new(DISPLAY).exists(),
+        })
     }
 
     /// Keeps one `smartconnect-mirror --host` alive from the first verified session on.
