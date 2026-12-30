@@ -40,8 +40,6 @@ pub const WEBCAM: &str = "smartconnect-webcam";
 pub const DISPLAY: &str = "smartconnect-display";
 /// Service 202 ("R4SS" PC screen on the phone; see docs/protocol/phone-as-display.md).
 pub const SERVICE_DISPLAY: i64 = 202;
-/// A display helper that exits unsuccessfully this soon never got the phone going.
-const DISPLAY_EARLY_EXIT: Duration = Duration::from_secs(5);
 
 /// PIDs of the children we started, signalled on daemon shutdown.
 #[derive(Default)]
@@ -134,7 +132,9 @@ impl Helpers {
         if self.display_pid_alive() || lock_held(&display_lock_path()) {
             return serde_json::json!({ "ok": true, "running": true, "mode": self.display_mode.lock().unwrap().clone(), "message": "already running" });
         }
-        match self.spawn(DISPLAY, &["--mode", mode]) {
+        // Extend captures the second physical display; mirror the first.
+        let display_index = if mode == "extend" { "1" } else { "0" };
+        match self.spawn(DISPLAY, &["--mode", mode, "--display-index", display_index]) {
             Ok(mut child) => {
                 let pid = child.id();
                 *self.display_pid.lock().unwrap() = pid;

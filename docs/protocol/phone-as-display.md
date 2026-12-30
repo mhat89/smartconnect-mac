@@ -14,14 +14,16 @@ switch, resolution-list and statistics commands.
 **macOS (this fork):** mirror verified live on a real phone (2026-12-30): `cmd 0` → offer →
 answer with the Mac screen visible on the phone. Differences from the Linux implementation:
 capture is `avfvideosrc capture-screen=true` (device-index selects the display; extend needs a
-second physical display — there is no vkms/virtual output), touch packets are counted but not
-yet injected, rotation (`cmd 7`) and resolution picks (`cmd 70`) are logged only, and no PC
-audio is sent. Sends go over fresh one-shot control connections, never the `watch` connection
+second physical display — there is no vkms/virtual output), touch packets are injected into
+the Mac as CGEvents (raw SCTP payloads tapped off `sctpdec`; tap/drag/long-press/scroll
+verified live 2026-12-30), rotation (`cmd 7`) and resolution picks (`cmd 70`) are logged
+only, and no PC audio is sent. Sends go over fresh one-shot control connections, never the `watch` connection
 (the daemon's watch handler does not read further commands from it, which silently dropped the
 first version's `cmd 0`).
 
 **Implementation:** [`display/src/main.rs`](../../display/src/main.rs) (this fork's macOS sender:
-signalling, capture, WebRTC sender). The Linux implementation splits this into
+signalling, capture, WebRTC sender) and [`display/src/input.rs`](../../display/src/input.rs)
+(phone input packets → CGEvents). The Linux implementation splits this into
 `display/src/session.rs` (signalling and the WebRTC sender), `display/src/capture.rs` (screen
 capture, virtual output), `display/src/input.rs` (input packets from the phone).
 

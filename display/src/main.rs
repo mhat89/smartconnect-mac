@@ -11,8 +11,9 @@
 //! `--display-index 0`); `--mode extend` captures the *second* physical display
 //! (`--display-index 1`) — macOS has no switchable virtual output like Linux vkms,
 //! so extend needs real second hardware for now. Touch packets from the phone are
-//! parsed and counted but not yet injected (needs CGEvent post + Accessibility);
-//! rotation (`cmd 7`), resolution picks (`cmd 70`) and audio are logged only.
+//! translated and injected into this Mac as synthetic events (CGEvent; needs
+//! Accessibility permission for the app); rotation (`cmd 7`), resolution picks
+//! (`cmd 70`) and audio are logged only.
 //!
 //! Single instance via the lock file in the runtime dir (same convention as the
 //! webcam helper). Started by the daemon (phone `cmd 50`, or the app's Display
@@ -34,6 +35,9 @@ use clap::Parser;
 use gst::prelude::*;
 use serde_json::{Value, json};
 use smartconnect_files::platform;
+
+mod input;
+use input::InputState;
 
 const SERVICE_DISPLAY: i64 = 202;
 const CMD_START: i64 = 0;
@@ -269,7 +273,37 @@ struct Session {
     webrtc: gst::Element,
     session_id: i64,
     st: Mutex<IceState>,
-    input_packets: Arc<(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)>, // (touch, other)
+    input: Arc<Mutex<InputState>>,
+}
+
+/// Feeds every SCTP message that webrtcbin's `sctpdec` receives (one src pad
+/// per stream) to the input handler, skipping the DCEP DATA_CHANNEL_OPEN.
+fn tap_sctp(webrtc: &gst::Element, input: Arc<Mutex<InputState>>, tapped: Arc<AtomicBool>) {
+    let Some(bin) = webrtc.downcast_ref::<gst::Bin>() else { return };
+    bin.connect_element_added(move |_, el| {
+        if el.factory().is_none_or(|f| f.name() != "sctpdec") {
+            return;
+        }
+        let input = input.clone();
+        let tapped = tapped.clone();
+        el.connect_pad_added(move |_, pad| {
+            if pad.direction() != gst::PadDirection::Src {
+                return;
+            }
+            tapped.store(true, Ordering::SeqCst);
+            let input = input.clone();
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let Some(map) = info.buffer().and_then(|b| b.map_readable().ok()) {
+                    let b = map.as_slice();
+                    let dcep_open = b.first() == Some(&3) && b.windows(16).any(|w| w == b"touchDataChannel");
+                    if !dcep_open {
+                        input.lock().unwrap().handle(b);
+                    }
+                }
+                gst::PadProbeReturn::Ok
+            });
+        });
+    });
 }
 
 impl Session {
@@ -371,12 +405,21 @@ impl Session {
         }
         rtpcapsfilter.static_pad("src").context("rtpcapsfilter has no src pad")?.link(&sinkpad)?;
 
+        let input = Arc::new(Mutex::new(InputState::new(display_index)));
+        {
+            let t = input.lock().unwrap().target();
+            println!(
+                "display: phone input -> injecting into display rect ({:.0},{:.0} {:.0}x{:.0}); Accessibility trusted={}",
+                t.x, t.y, t.w, t.h,
+                input::trusted()
+            );
+        }
         let session = Arc::new(Session {
             pipeline: pipeline.clone(),
             webrtc: webrtc.clone(),
             session_id,
             st: Mutex::new(IceState::default()),
-            input_packets: Arc::default(),
+            input,
         });
 
         // ICE candidates trickle out once the answer is sent; before that, queue them.
@@ -393,27 +436,34 @@ impl Session {
                 None
             });
         }
-        // Touch data channel: count packets (injection is a follow-up; see module doc).
+        // Phone input: the packets arrive as data-channel STRING messages, which
+        // webrtcbin truncates at the first NUL (a touch packet starts with a zero
+        // u32, so the application would see empty strings). Tap the raw SCTP
+        // payloads off sctpdec's source pads instead; the data-channel callback
+        // below is only a fallback for when no tap pad was seen.
+        let tapped = Arc::new(AtomicBool::new(false));
+        tap_sctp(&webrtc, session.input.clone(), tapped.clone());
         {
             let me = Arc::downgrade(&session);
+            let tapped = tapped.clone();
             webrtc.connect("on-data-channel", false, move |args| {
                 let Some(me) = me.upgrade() else { return None };
                 let Ok(dc) = args[1].get::<gst_webrtc::WebRTCDataChannel>() else { return None };
-                let counters = me.input_packets.clone();
+                let input = me.input.clone();
+                let dc_tapped = tapped.clone();
                 dc.connect_on_message_data(move |_, data| {
+                    if dc_tapped.load(Ordering::SeqCst) {
+                        return;
+                    }
                     if let Some(bytes) = data {
                         let b: Vec<u8> = bytes.iter().copied().collect();
-                        if b.len() >= 4 {
-                            let ty = u32::from_le_bytes(b[..4].try_into().unwrap());
-                            if ty == 0 {
-                                counters.0.fetch_add(1, Ordering::Relaxed);
-                            } else {
-                                counters.1.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
+                        input.lock().unwrap().handle(&b);
                     }
                 });
-                println!("phone data channel open (touch input is counted, not yet injected)");
+                println!(
+                    "phone data channel open (touch input injected into this Mac; raw SCTP tap: {})",
+                    tapped.load(Ordering::SeqCst)
+                );
                 None
             });
         }
@@ -563,6 +613,8 @@ fn main() -> Result<()> {
     if cli.mode != "mirror" && cli.mode != "extend" {
         bail!("--mode must be mirror or extend, got {:?}", cli.mode);
     }
+    // Extend defaults to the second display; an explicit --display-index wins.
+    let display_index = if cli.mode == "extend" && cli.display_index == 0 { 1 } else { cli.display_index };
     // SAFETY: signal handlers only flip an atomic flag.
     unsafe {
         libc::signal(libc::SIGINT, on_signal as *const () as usize as libc::sighandler_t);
@@ -637,7 +689,7 @@ fn main() -> Result<()> {
                     };
                     let size = offer_size(&f.inner, cli.max_width, cli.max_height);
                     println!("display: phone offer {}x{}@{} — building capture pipeline", size.width, size.height, size.fps);
-                    match Session::build(&sig, &tx, &cli.mode, cli.display_index, size.width, size.height, size.fps, session_id, offer_sdp) {
+                    match Session::build(&sig, &tx, &cli.mode, display_index, size.width, size.height, size.fps, session_id, offer_sdp) {
                         Ok(s) => {
                             if let Err(e) = s.answer(&sig, offer_sdp) {
                                 eprintln!("display: answer failed: {e:#}");
@@ -723,9 +775,9 @@ fn main() -> Result<()> {
     }
 
     if let Some(s) = &session {
-        let (touch, other) = (s.input_packets.0.load(Ordering::Relaxed), s.input_packets.1.load(Ordering::Relaxed));
+        let (touch, other, injected) = s.input.lock().unwrap().counters();
         if touch + other > 0 {
-            println!("display: received {touch} touch and {other} other input packets (not injected in this build)");
+            println!("display: received {touch} touch and {other} other input packets ({injected} actions injected into this Mac)");
         }
         s.close();
     }

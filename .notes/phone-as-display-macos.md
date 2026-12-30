@@ -4,8 +4,9 @@
 
 The Mac's screen can be shown on the phone in Smart Connect's full-screen display view
 (mirror verified live on 2026-12-30; extend captures a second physical display).
-Started from the macOS app's **Display** toggle (menu-bar panel and Phone page) or
-from the phone (`cmd 50`); stopped by the same toggle or from the phone (`cmd 52`).
+Started from the macOS app's **Main**/**Extend** buttons (menu-bar panel and Phone page,
+mode stored in `phoneDisplayMode`) or from the phone (`cmd 50`); stopped by the same
+buttons or from the phone (`cmd 52`). Touch on the phone injects into the Mac.
 
 ## How
 
@@ -18,9 +19,14 @@ from the phone (`cmd 50`); stopped by the same toggle or from the phone (`cmd 52
   `src/helpers_macos.rs` (Linux twin kept in parity), `display_start/stop/status`
   control commands in `src/control.rs`, `answer_display` spawns the helper on the
   phone's `cmd 50`. The single-instance flock lives in the runtime dir.
-- App: Display quick action + Phone-page button toggling via `DaemonClient`
-  (`toggleDisplay()`), Mirror/Extend picker in Settings (`phoneDisplayMode`).
+- App: Main/Extend quick actions + Phone-page buttons via `DaemonClient`
+  (`toggleDisplay(mode:)` — same mode stops, other mode restarts in that mode);
+  the Settings picker (`phoneDisplayMode`) stays as the stored default.
   `macapp/build.sh` builds/bundles the helper behind the same GStreamer gate as the webcam.
+- Input: `display/src/input.rs` decodes the phone's touch/mouse/keyboard/pen packets,
+  translates gestures (tap/drag/long-press/scroll), and posts CGEvents into the
+  captured display's bounds. Daemon spawns the helper with `--display-index 0|1`
+  matching mirror/extend.
 
 ```mermaid
 sequenceDiagram
@@ -61,7 +67,12 @@ sequenceDiagram
 
 ## Not yet
 
-Touch/keyboard input from the phone is parsed and counted but not injected (needs
-CGEvent posting); rotation (`cmd 7`) and resolution picks (`cmd 70`) are logged
-only; no PC audio is sent (`setAudio:false`); extend is untested without a second
-display. Protocol details: `docs/protocol/phone-as-display.md`.
+Touch input **is** injected (`display/src/input.rs`): the raw SCTP payloads are
+tapped off `sctpdec`'s source pads (data-channel string messages arrive truncated
+at the first NUL), translated against the captured display's bounds, and posted as
+CGEvents — tap = left click, move past a threshold = left drag, hold ≥ 600 ms =
+right click, two fingers = scroll; mouse/pen/keyboard packets are translated too.
+Verified live on a real phone (671 touch packets → 650 actions in one session).
+Still logged-only: rotation (`cmd 7`) and resolution picks (`cmd 70`); no PC audio
+is sent (`setAudio:false`); extend is untested without a second display.
+Protocol details: `docs/protocol/phone-as-display.md`.

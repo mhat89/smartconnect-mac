@@ -655,10 +655,13 @@ rotation · 🟡 audio · 🟡 started from the phone
 phone, and turns your touches on the phone into pointer input on the PC. The daemon must be running
 and the phone connected.
 
-**macOS:** the menu-bar panel's **Display** button (and the Phone page's **2nd display** button)
-toggles the session; **Settings → Share Hub → Phone display mode** picks Mirror (this Mac's main
-screen) or Extend (a second Mac display — it needs one attached). Mirror is verified live; touch
-input from the phone is not injected yet. The phone must be unlocked when a session starts (a
+**macOS:** the menu-bar panel's **Main** and **Extend** buttons (and the Phone page's
+**Main display** / **Extend display** buttons) start or stop the session in that mode;
+**Settings → Share Hub → Phone display mode** stores the default. Main display shows this
+Mac's main screen; Extend captures a second Mac display (it needs one attached). Touch on
+the phone controls this Mac — tap = click, drag = drag, hold = right-click, two fingers =
+scroll (needs Accessibility permission for SmartConnect, as for Cross Control). Main
+display and touch are verified live. The phone must be unlocked when a session starts (a
 locked phone answers `cmd 68` and refuses). Starting from the phone's display tile works too:
 the daemon launches the same helper.
 
